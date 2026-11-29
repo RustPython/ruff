@@ -354,6 +354,9 @@ pub enum ParseErrorType {
     /// An unexpected token was found at the end of an expression parsing
     UnexpectedExpressionToken,
 
+    /// The interactive start rule cannot consume the current token.
+    InvalidInteractiveInput,
+
     /// An f-string error containing the [`InterpolatedStringErrorType`].
     FStringError(InterpolatedStringErrorType),
     /// A t-string error containing the [`InterpolatedStringErrorType`].
@@ -747,7 +750,7 @@ impl std::fmt::Display for ParseErrorType {
             ParseErrorType::TStringError(error) => {
                 write_interpolated_string_error(f, InterpolatedStringKind::TString, error)
             }
-            ParseErrorType::UnexpectedExpressionToken => f.write_str("invalid syntax"),
+            ParseErrorType::UnexpectedExpressionToken | ParseErrorType::InvalidInteractiveInput => f.write_str("invalid syntax"),
         }
     }
 }

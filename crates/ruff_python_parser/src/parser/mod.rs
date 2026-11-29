@@ -8,7 +8,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
     Alias, AtomicNodeIndex, ElifElseClause, Expr, Int, IpyEscapeKind, Keyword, Mod, ModExpression,
-    ModModule, ParameterWithDefault, Stmt, StringFlags,
+    ModModule, ParameterWithDefault, Stmt, StringFlags, Suite,
 };
 use ruff_python_trivia::is_python_whitespace;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -160,7 +160,12 @@ impl<'src> Parser<'src> {
         start_offset: TextSize,
         options: ParseOptions,
     ) -> Self {
-        let tokens = TokenSource::from_source(source, options.mode, start_offset);
+        let tokens = TokenSource::from_source(
+            source,
+            options.mode,
+            start_offset,
+            options.dont_imply_dedent,
+        );
 
         Parser {
             options,
@@ -241,6 +246,7 @@ impl<'src> Parser<'src> {
                 Mod::Expression(parser.parse_single_expression())
             }
             Mode::Module | Mode::Ipython => Mod::Module(parser.parse_module()),
+            Mode::Single => Mod::Module(parser.parse_interactive()),
         });
 
         self.finish(syntax)
@@ -284,6 +290,72 @@ impl<'src> Parser<'src> {
             body: Box::new(parsed_expr.expr),
             range: self.node_range(start),
             node_index: AtomicNodeIndex::NONE,
+        }
+    }
+
+    /// Parses the interactive start rule before any compiler or AST validation.
+    fn parse_interactive(&mut self) -> ModModule {
+        // Even the single-input rule needs the enclosing statement recovery
+        // boundaries for errors inside a list, import, or suite.
+        self.recovery_context = RecoveryContext::from_kind(RecoveryContextKind::ModuleStatements);
+        let mut body = Suite::new();
+        if self.at(TokenKind::Indent) {
+            self.add_error(
+                ParseErrorType::UnexpectedIndentation,
+                self.current_token_range(),
+            );
+        } else if self.at(TokenKind::EndOfFile) {
+            self.add_error(
+                ParseErrorType::InvalidInteractiveInput,
+                self.current_token_range(),
+            );
+        } else if !self.eat(TokenKind::Newline) {
+            let stmt = self.parse_statement();
+            let compound = matches!(
+                &stmt,
+                Stmt::FunctionDef(_)
+                    | Stmt::ClassDef(_)
+                    | Stmt::For(_)
+                    | Stmt::While(_)
+                    | Stmt::If(_)
+                    | Stmt::With(_)
+                    | Stmt::Match(_)
+                    | Stmt::Try(_)
+            );
+            body.push(stmt);
+            if compound {
+                if !self.eat(TokenKind::Newline) || !self.at(TokenKind::EndOfFile) {
+                    self.add_error(
+                        ParseErrorType::InvalidInteractiveInput,
+                        self.current_token_range(),
+                    );
+                }
+            } else {
+                let mut progress = ParserProgress::default();
+                while self.tokens.previous_kind() == Some(TokenKind::Semi)
+                    && !self.at(TokenKind::EndOfFile)
+                {
+                    progress.assert_progressing(self);
+                    body.push(self.parse_single_simple_statement());
+                }
+                if self.tokens.previous_kind() != Some(TokenKind::Newline) {
+                    self.add_error(
+                        ParseErrorType::InvalidInteractiveInput,
+                        self.current_token_range(),
+                    );
+                }
+            }
+        }
+
+        while !self.at(TokenKind::EndOfFile) {
+            self.bump_any();
+        }
+        self.bump(TokenKind::EndOfFile);
+        ModModule {
+            body,
+            range: TextRange::new(self.start_offset, self.current_token_range().end()),
+            node_index: AtomicNodeIndex::NONE,
+            runtime_body: None,
         }
     }
 

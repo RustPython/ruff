@@ -164,7 +164,7 @@ impl<'src> Parser<'src> {
     /// This statement must be terminated by a newline or semicolon.
     ///
     /// Use [`Parser::parse_simple_statements`] to parse a sequence of simple statements.
-    fn parse_single_simple_statement(&mut self) -> Stmt {
+    pub(super) fn parse_single_simple_statement(&mut self) -> Stmt {
         let stmt = self.parse_simple_statement();
 
         // The order of the token is important here.
@@ -3558,7 +3558,11 @@ impl<'src> Parser<'src> {
             parser.stmt_scratch.take_thin_vec(snapshot)
         });
 
-        self.expect(TokenKind::Dedent);
+        if self.options.mode == Mode::Single && self.at(TokenKind::EndOfFile) {
+            self.add_error(ParseErrorType::InvalidInteractiveInput, self.current_token_range());
+        } else {
+            self.expect(TokenKind::Dedent);
+        }
 
         statements
     }

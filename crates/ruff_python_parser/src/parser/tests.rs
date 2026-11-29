@@ -639,3 +639,24 @@ fn non_printable_character() {
         "invalid non-printable character U+00A0"
     );
 }
+
+#[test]
+fn interactive_start_rule_requires_compound_terminator() {
+    for (source, dont_imply_dedent, valid) in [
+        ("x = 1; x = 2", false, true),
+        ("if 1: pass", false, false),
+        ("if 1: pass\n", true, true),
+        ("if 1:\n pass", false, true),
+        ("if 1:\n pass", true, false),
+        ("if 1:\n pass\n", true, true),
+        ("if 1:\n if 2:\n  pass", false, true),
+        ("if 1:\n pass\nelse: pass", false, false),
+        ("if 1: pass\nnext = 1", false, false),
+    ] {
+        let options = ParseOptions::from(Mode::Single).with_dont_imply_dedent(dont_imply_dedent);
+        assert_eq!(parse(source, options).is_ok(), valid, "{source:?}");
+    }
+
+    assert!(parse_module("if 1: pass").is_ok());
+    assert!(parse_module("if 1: pass\nnext = 1").is_ok());
+}
