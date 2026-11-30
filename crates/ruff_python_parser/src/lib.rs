@@ -626,6 +626,9 @@ pub enum Mode {
     /// The code consists of a sequence of statements.
     Module,
 
+    /// One interactive input: a simple statement group or a compound statement plus newline.
+    Single,
+
     /// The code consists of a single expression.
     Expression,
 
@@ -657,7 +660,8 @@ impl std::str::FromStr for Mode {
     type Err = ModeParseError;
     fn from_str(s: &str) -> Result<Self, ModeParseError> {
         match s {
-            "exec" | "single" => Ok(Mode::Module),
+            "exec" => Ok(Mode::Module),
+            "single" => Ok(Mode::Single),
             "eval" => Ok(Mode::Expression),
             "ipython" => Ok(Mode::Ipython),
             _ => Err(ModeParseError),

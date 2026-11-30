@@ -73,6 +73,9 @@ pub struct Lexer<'src> {
 
     /// Lexer mode.
     mode: Mode,
+    dont_imply_dedent: bool,
+    single_parsing_started: bool,
+    single_eof_dedents: bool,
 
     /// F-string and t-string contexts.
     interpolated_strings: InterpolatedStrings,
@@ -111,6 +114,9 @@ impl<'src> Lexer<'src> {
             indentations: Indentations::default(),
             pending_indentation: None,
             mode,
+            dont_imply_dedent: false,
+            single_parsing_started: false,
+            single_eof_dedents: false,
             interpolated_strings: InterpolatedStrings::default(),
             errors: Vec::new(),
         };
@@ -123,6 +129,11 @@ impl<'src> Lexer<'src> {
         }
 
         lexer
+    }
+
+    pub(crate) fn with_dont_imply_dedent(mut self, dont_imply_dedent: bool) -> Self {
+        self.dont_imply_dedent = dont_imply_dedent;
+        self
     }
 
     /// Returns the kind of the current token.
@@ -178,6 +189,13 @@ impl<'src> Lexer<'src> {
         // `lex_token` marks the start on the path that lexes each token.
         self.current_flags = TokenFlags::empty();
         self.current_kind = self.lex_token();
+        if self.mode == Mode::Single
+            && !self.current_kind.is_trivia()
+            && !matches!(self.current_kind, TokenKind::EndOfFile)
+            && !self.single_eof_dedents
+        {
+            self.single_parsing_started = true;
+        }
         // For `Unknown` token, the `push_error` method updates the current range.
         if !matches!(self.current_kind, TokenKind::Unknown) {
             self.current_range = self.token_range();
@@ -322,7 +340,11 @@ impl<'src> Lexer<'src> {
         }
 
         // Handle indentation if this is a new, not all empty, logical line
-        if !matches!(self.cursor.first(), '\n' | '\r' | '#' | EOF_CHAR) {
+        if !matches!(self.cursor.first(), '\n' | '\r' | '#' | EOF_CHAR)
+            || (self.mode == Mode::Single
+                && self.cursor.is_eof()
+                && self.current_kind != TokenKind::Comment)
+        {
             self.state = State::NonEmptyLogicalLine;
 
             // Set to false so that we don't handle indentation on the next call.
@@ -1481,6 +1503,26 @@ impl<'src> Lexer<'src> {
             return TokenKind::Unknown;
         }
 
+        if self.mode == Mode::Single {
+            // CPython's interactive token feed turns an end marker into a
+            // newline and queues the implied dedents, in that order.
+            if self.single_eof_dedents {
+                if !self.dont_imply_dedent && self.indentations.dedent().is_some() {
+                    self.single_parsing_started = true;
+                    return TokenKind::Dedent;
+                }
+                self.single_eof_dedents = false;
+            }
+            if self.single_parsing_started {
+                // Set the flag even when there are no dedents; it also keeps
+                // next_token() from treating this synthetic newline as input.
+                self.single_eof_dedents = true;
+                self.single_parsing_started = false;
+                return TokenKind::Newline;
+            }
+            return TokenKind::EndOfFile;
+        }
+
         // Next, insert a trailing newline, if required.
         if !self.state.is_new_logical_line() {
             self.state = State::AfterNewline;
@@ -1727,6 +1769,8 @@ impl<'src> Lexer<'src> {
             brackets: self.brackets.clone(),
             indentations_checkpoint: self.indentations.checkpoint(),
             pending_indentation: self.pending_indentation,
+            single_parsing_started: self.single_parsing_started,
+            single_eof_dedents: self.single_eof_dedents,
             interpolated_strings_checkpoint: self.interpolated_strings.checkpoint(),
             errors_position: self.errors.len(),
         }
@@ -1744,6 +1788,8 @@ impl<'src> Lexer<'src> {
             brackets,
             indentations_checkpoint,
             pending_indentation,
+            single_parsing_started,
+            single_eof_dedents,
             interpolated_strings_checkpoint,
             errors_position,
         } = checkpoint;
@@ -1761,6 +1807,8 @@ impl<'src> Lexer<'src> {
         self.brackets = brackets;
         self.indentations.rewind(indentations_checkpoint);
         self.pending_indentation = pending_indentation;
+        self.single_parsing_started = single_parsing_started;
+        self.single_eof_dedents = single_eof_dedents;
         self.interpolated_strings
             .rewind(interpolated_strings_checkpoint);
         self.errors.truncate(errors_position);
@@ -1810,6 +1858,8 @@ pub(crate) struct LexerCheckpoint {
     brackets: Vec<OpenBracket>,
     indentations_checkpoint: IndentationsCheckpoint,
     pending_indentation: Option<Indentation>,
+    single_parsing_started: bool,
+    single_eof_dedents: bool,
     interpolated_strings_checkpoint: InterpolatedStringsCheckpoint,
     errors_position: usize,
 }
