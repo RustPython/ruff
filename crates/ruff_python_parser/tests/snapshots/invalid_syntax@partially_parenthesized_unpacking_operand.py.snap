@@ -40,13 +40,16 @@ Module(
                                                         node_index: NodeIndex(None),
                                                         range: 10..12,
                                                         items: [],
+                                                        runtime_values: None,
                                                     },
                                                 ),
                                             ],
+                                            runtime_values: None,
                                         },
                                     ),
                                 },
                             ],
+                            runtime_values: None,
                         },
                     ),
                 },
@@ -87,10 +90,12 @@ Module(
                                                     },
                                                 ),
                                             ],
+                                            runtime_comparators: None,
                                         },
                                     ),
                                 },
                             ],
+                            runtime_values: None,
                         },
                     ),
                 },
@@ -129,9 +134,11 @@ Module(
                                                             elts: [],
                                                             ctx: Load,
                                                             parenthesized: true,
+                                                            runtime_elts: None,
                                                         },
                                                     ),
                                                 ],
+                                                runtime_values: None,
                                             },
                                         ),
                                         ctx: Load,
@@ -140,11 +147,13 @@ Module(
                             ],
                             ctx: Load,
                             parenthesized: true,
+                            runtime_elts: None,
                         },
                     ),
                 },
             ),
         ],
+        runtime_body: None,
     },
 )
 ```
@@ -152,7 +161,7 @@ Module(
 
   |
 1 | {**(x) or {}}
-  |    ^^^^^^^^^ Syntax Error: Boolean expression cannot be used here
+  |    ^^^^^^^^^ Syntax Error: boolean expression cannot be used here
 2 | {**(x) < y}
 3 | (*(x) or (),)
   |
@@ -161,7 +170,7 @@ Module(
   |
 1 | {**(x) or {}}
 2 | {**(x) < y}
-  |    ^^^^^^^ Syntax Error: Comparison expression cannot be used here
+  |    ^^^^^^^ Syntax Error: comparison expression cannot be used here
 3 | (*(x) or (),)
   |
 
@@ -170,4 +179,4 @@ Module(
 1 | {**(x) or {}}
 2 | {**(x) < y}
 3 | (*(x) or (),)
-  |   ^^^^^^^^^ Syntax Error: Boolean expression cannot be used here
+  |   ^^^^^^^^^ Syntax Error: boolean expression cannot be used here

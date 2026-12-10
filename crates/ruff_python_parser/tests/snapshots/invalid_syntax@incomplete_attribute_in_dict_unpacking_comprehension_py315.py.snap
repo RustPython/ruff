@@ -61,6 +61,8 @@ Module(
                                     ),
                                     ifs: [],
                                     is_async: false,
+                                    runtime_ifs: None,
+                                    runtime_is_async: None,
                                 },
                             ],
                         },
@@ -68,6 +70,7 @@ Module(
                 },
             ),
         ],
+        runtime_body: None,
     },
 )
 ```
@@ -76,4 +79,4 @@ Module(
   |
 1 | # parse_options: {"target-version": "3.15"}
 2 | {**x. for x in xs}
-  |       ^^^ Syntax Error: Expected an identifier
+  |       ^^^ Syntax Error: invalid syntax

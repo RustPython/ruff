@@ -8,7 +8,7 @@ use ruff_python_ast::name::Name;
 use ruff_python_ast::token::TokenKind;
 use ruff_python_ast::{
     Alias, AtomicNodeIndex, ElifElseClause, Expr, Int, IpyEscapeKind, Keyword, Mod, ModExpression,
-    ModModule, ParameterWithDefault, Stmt, StringFlags,
+    ModModule, ParameterWithDefault, Stmt, StringFlags, Suite,
 };
 use ruff_python_trivia::is_python_whitespace;
 use ruff_text_size::{Ranged, TextRange, TextSize};
@@ -16,7 +16,10 @@ use rustc_hash::FxBuildHasher;
 use thin_vec::ThinVec;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::UnsupportedSyntaxError;
+use crate::error::{
+    InterpolatedStringErrorType, LexicalError, LexicalErrorType, UnsupportedSyntaxError,
+};
+use crate::lexer::Lexer;
 use crate::parser::expression::ExpressionContext;
 use crate::parser::progress::{ParserProgress, TokenId};
 use crate::parser::scratch_buffer::ScratchBuffer;
@@ -28,6 +31,7 @@ use crate::{Parsed, Tokens};
 
 pub use crate::parser::options::ParseOptions;
 
+mod case_diagnostics;
 mod expression;
 mod helpers;
 mod options;
@@ -60,6 +64,9 @@ impl NameInterner {
 #[derive(Debug)]
 pub(crate) struct Parser<'src> {
     source: &'src str,
+    runtime: Option<&'src dyn crate::ParseRuntime>,
+    /// Interpreter decoder failures cannot be undone by grammar backtracking.
+    decoder_abort: Option<ParseError>,
 
     /// Token source for the parser that skips over any non-trivia token.
     tokens: TokenSource<'src>,
@@ -72,6 +79,11 @@ pub(crate) struct Parser<'src> {
 
     /// Stores all the syntax errors found during the parsing.
     errors: Vec<ParseError>,
+
+    /// The first conditional unpacking error from the invalid-grammar fallback,
+    /// used only when the overall parse fails.
+    deferred_starred_unpacking_error: Option<ParseError>,
+    standalone_case_error: Option<ParseError>,
 
     /// Stores non-fatal syntax errors found during parsing, such as version-related errors.
     unsupported_syntax_errors: Vec<UnsupportedSyntaxError>,
@@ -91,6 +103,19 @@ pub(crate) struct Parser<'src> {
 
     /// The start offset in the source code from which to start parsing at.
     start_offset: TextSize,
+
+    /// The start of the token at which the parser first recovered from an unclosed bracket, if
+    /// that happened before any error was found. The error itself is reported at the end of the
+    /// bracket's logical line.
+    first_unclosed_bracket_recovery: Option<TextSize>,
+
+    /// The first escape sequence error in a literal part of the f-string or t-string being
+    /// parsed. It is reported at the closing quote once the string ends.
+    interpolated_string_escape_error: Option<LexicalErrorType>,
+
+    /// The kind of the innermost f-string or t-string whose replacement field expression is
+    /// being parsed, and the bracket level inside its brace, where a `:` starts the format spec.
+    replacement_field: Option<(InterpolatedStringKind, usize)>,
 
     /// Number of active recursive statement, expression, and pattern parsing operations.
     #[cfg(feature = "stacker")]
@@ -115,6 +140,15 @@ pub(crate) struct Parser<'src> {
     elif_else_scratch: ScratchBuffer<ElifElseClause>,
 }
 
+/// A bracket that encloses part of an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Bracket {
+    /// The arguments of a call or the slices of a subscript.
+    CallOrSubscript,
+    /// A parenthesized expression, list, set or dictionary.
+    Display,
+}
+
 impl<'src> Parser<'src> {
     /// Create a new parser for the given source code.
     pub(crate) fn new(source: &'src str, options: ParseOptions) -> Self {
@@ -127,19 +161,28 @@ impl<'src> Parser<'src> {
         start_offset: TextSize,
         options: ParseOptions,
     ) -> Self {
-        let tokens = TokenSource::from_source(source, options.mode, start_offset);
+        let tokens = TokenSource::from_source(
+            source,
+            options.mode,
+            start_offset,
+            options.dont_imply_dedent,
+        );
 
         // Standalone expressions (such as quoted annotations) never contain statements
         // and often don't need scratch storage for expression lists either.
         let (expr_capacity, stmt_capacity) = match options.mode {
-            Mode::Module | Mode::Ipython => (16, 32),
+            Mode::Module | Mode::Single | Mode::Ipython => (16, 32),
             Mode::Expression | Mode::ParenthesizedExpression => (0, 0),
         };
 
         Parser {
             options,
             source,
+            runtime: None,
+            decoder_abort: None,
             errors: Vec::new(),
+            deferred_starred_unpacking_error: None,
+            standalone_case_error: None,
             unsupported_syntax_errors: Vec::new(),
             tokens,
             name_interner: NameInterner::default(),
@@ -147,6 +190,9 @@ impl<'src> Parser<'src> {
             recovery_context: RecoveryContext::empty(),
             prev_token_end: TextSize::new(0),
             start_offset,
+            first_unclosed_bracket_recovery: None,
+            interpolated_string_escape_error: None,
+            replacement_field: None,
             #[cfg(feature = "stacker")]
             recursion_depth: 0,
             current_token_id: TokenId::default(),
@@ -159,6 +205,49 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Recovery after a committed syntax error must not load interpreter modules while
+    /// decoding later literals. The built-in database remains available for recovery ASTs.
+    fn runtime_for_literal(&self, range: TextRange) -> Option<&'src dyn crate::ParseRuntime> {
+        let runtime = self.runtime?;
+        if self.decoder_abort.is_none()
+            && !self
+                .tokens
+                .has_tokenizer_error_in(TextRange::new(self.start_offset, range.start()))
+            && self.errors.is_empty()
+        {
+            Some(runtime)
+        } else {
+            None
+        }
+    }
+
+    fn literal_decoded(
+        &mut self,
+        source: &str,
+        flags: ruff_python_ast::AnyStringFlags,
+        range: TextRange,
+    ) {
+        if let Some(runtime) = self.runtime_for_literal(range)
+            && let Err(error) = runtime.literal_decoded(source, flags, range)
+        {
+            self.decoder_abort.get_or_insert(error);
+        }
+    }
+
+    fn record_decoder_abort(&mut self, error: &crate::error::LexicalError) {
+        if self.runtime_for_literal(error.location()).is_some() {
+            self.decoder_abort.get_or_insert_with(|| ParseError {
+                error: ParseErrorType::Lexical(error.error().clone()),
+                location: error.location(),
+            });
+        }
+    }
+
+    pub(crate) fn with_runtime(mut self, provider: &'src dyn crate::ParseRuntime) -> Self {
+        self.runtime = Some(provider);
+        self
+    }
+
     /// Consumes the [`Parser`] and returns the parsed [`Parsed`].
     pub(crate) fn parse(mut self) -> Parsed<Mod> {
         let syntax = self.maybe_grow_stack(|parser| match parser.options.mode {
@@ -166,6 +255,7 @@ impl<'src> Parser<'src> {
                 Mod::Expression(parser.parse_single_expression())
             }
             Mode::Module | Mode::Ipython => Mod::Module(parser.parse_module()),
+            Mode::Single => Mod::Module(parser.parse_interactive()),
         });
 
         self.finish(syntax)
@@ -212,6 +302,72 @@ impl<'src> Parser<'src> {
         }
     }
 
+    /// Parses the interactive start rule before any compiler or AST validation.
+    fn parse_interactive(&mut self) -> ModModule {
+        // Even the single-input rule needs the enclosing statement recovery
+        // boundaries for errors inside a list, import, or suite.
+        self.recovery_context = RecoveryContext::from_kind(RecoveryContextKind::ModuleStatements);
+        let mut body = Suite::new();
+        if self.at(TokenKind::Indent) {
+            self.add_error(
+                ParseErrorType::UnexpectedIndentation,
+                self.current_token_range(),
+            );
+        } else if self.at(TokenKind::EndOfFile) {
+            self.add_error(
+                ParseErrorType::InvalidInteractiveInput,
+                self.current_token_range(),
+            );
+        } else if !self.eat(TokenKind::Newline) {
+            let stmt = self.parse_statement();
+            let compound = matches!(
+                &stmt,
+                Stmt::FunctionDef(_)
+                    | Stmt::ClassDef(_)
+                    | Stmt::For(_)
+                    | Stmt::While(_)
+                    | Stmt::If(_)
+                    | Stmt::With(_)
+                    | Stmt::Match(_)
+                    | Stmt::Try(_)
+            );
+            body.push(stmt);
+            if compound {
+                if !self.eat(TokenKind::Newline) || !self.at(TokenKind::EndOfFile) {
+                    self.add_error(
+                        ParseErrorType::InvalidInteractiveInput,
+                        self.current_token_range(),
+                    );
+                }
+            } else {
+                let mut progress = ParserProgress::default();
+                while self.tokens.previous_kind() == Some(TokenKind::Semi)
+                    && !self.at(TokenKind::EndOfFile)
+                {
+                    progress.assert_progressing(self);
+                    body.push(self.parse_single_simple_statement());
+                }
+                if self.tokens.previous_kind() != Some(TokenKind::Newline) {
+                    self.add_error(
+                        ParseErrorType::InvalidInteractiveInput,
+                        self.current_token_range(),
+                    );
+                }
+            }
+        }
+
+        while !self.at(TokenKind::EndOfFile) {
+            self.bump_any();
+        }
+        self.bump(TokenKind::EndOfFile);
+        ModModule {
+            body,
+            range: TextRange::new(self.start_offset, self.current_token_range().end()),
+            node_index: AtomicNodeIndex::NONE,
+            runtime_body: None,
+        }
+    }
+
     /// Parses a Python module.
     ///
     /// This is to be used for [`Mode::Module`] and [`Mode::Ipython`].
@@ -226,6 +382,7 @@ impl<'src> Parser<'src> {
             body,
             range: TextRange::new(self.start_offset, self.current_token_range().end()),
             node_index: AtomicNodeIndex::NONE,
+            runtime_body: None,
         }
     }
 
@@ -235,6 +392,15 @@ impl<'src> Parser<'src> {
             TokenKind::EndOfFile,
             "Parser should be at the end of the file."
         );
+        if let Some(error) = self.decoder_abort {
+            let (tokens, _) = self.tokens.finish();
+            return Parsed::new(
+                syntax,
+                Tokens::new(tokens),
+                vec![error],
+                self.unsupported_syntax_errors,
+            );
+        }
         // TODO consider re-integrating lexical error handling into the parser?
         let mut parse_errors = self.errors;
         // Recovery can report errors at earlier positions than errors already collected.
@@ -245,6 +411,28 @@ impl<'src> Parser<'src> {
         // There's no fast path for when there are no parse errors because a lex error
         // always results in a parse error.
         if lex_errors.is_empty() {
+            if !parse_errors.is_empty()
+                && let Some(error) = self.deferred_starred_unpacking_error
+            {
+                // CPython retries its invalid grammar rules only after a parse failure.
+                // Preserve encounter order, including nested operands whose ranges begin
+                // after the outer expression's later error. Semantic errors occur later.
+                parse_errors.insert(0, error);
+            }
+            if let Some(primary) = self.standalone_case_error
+                && let Some(index) = parse_errors.iter().position(|error| *error == primary)
+            {
+                // The invalid standalone-case production supersedes the
+                // ordinary recovery diagnostic even when its span is later.
+                parse_errors[..=index].rotate_right(1);
+            }
+            prioritize_tokenizer_error(
+                &mut parse_errors,
+                self.source,
+                self.options.mode,
+                self.start_offset,
+                self.first_unclosed_bracket_recovery,
+            );
             return Parsed::new(
                 syntax,
                 Tokens::new(tokens),
@@ -265,6 +453,17 @@ impl<'src> Parser<'src> {
                 .cmp(&lex_error.location().start())
             {
                 Ordering::Less => merged.push(parse_errors.next().unwrap()),
+                // A replacement field error at a token the tokenizer accepts replaces the lex
+                // error of that token.
+                Ordering::Equal
+                    if matches!(
+                        parse_error.error,
+                        ParseErrorType::FStringError(_) | ParseErrorType::TStringError(_)
+                    ) && !lex_error.error().is_tokenizer_error() =>
+                {
+                    lex_errors.next().unwrap();
+                    merged.push(parse_errors.next().unwrap());
+                }
                 Ordering::Equal => {
                     // Skip the parse error if we already have a lex error at the same location..
                     parse_errors.next().unwrap();
@@ -276,6 +475,13 @@ impl<'src> Parser<'src> {
 
         merged.extend(parse_errors);
         merged.extend(lex_errors.map(ParseError::from));
+        prioritize_tokenizer_error(
+            &mut merged,
+            self.source,
+            self.options.mode,
+            self.start_offset,
+            self.first_unclosed_bracket_recovery,
+        );
 
         Parsed::new(
             syntax,
@@ -288,6 +494,140 @@ impl<'src> Parser<'src> {
     /// Returns the start position for a node that starts at the current token.
     fn node_start(&self) -> TextSize {
         self.current_token_range().start()
+    }
+
+    /// Returns the 1-based line number of `offset` in the source.
+    ///
+    /// `\n`, `\r\n`, and a lone `\r` each count as one line break.
+    pub(super) fn line_number(&self, offset: TextSize) -> u32 {
+        line_number(self.source, offset)
+    }
+
+    /// Returns `true` if the already parsed expression at `range` is enclosed in parentheses of
+    /// its own.
+    fn is_parenthesized(&self, range: TextRange) -> bool {
+        self.enclosing_parentheses(range).is_some()
+    }
+
+    /// Returns the end of the already parsed expression at `range`, including the parentheses
+    /// that enclose only it.
+    fn parenthesized_end(&self, mut range: TextRange) -> TextSize {
+        while let Some(parenthesized) = self.enclosing_parentheses(range) {
+            range = parenthesized;
+        }
+        range.end()
+    }
+
+    /// Returns the range from the `(` directly before `range` to the `)` directly after it, if
+    /// both exist.
+    fn enclosing_parentheses(&self, range: TextRange) -> Option<TextRange> {
+        let tokens = self.tokens.bumped();
+        let before = tokens[..tokens.partition_point(|token| token.start() < range.start())]
+            .iter()
+            .rev()
+            .find(|token| !token.kind().is_trivia())
+            .filter(|token| token.kind() == TokenKind::Lpar)?;
+        let (after_kind, after_range) = self.token_after(range.end());
+        (after_kind == TokenKind::Rpar).then(|| TextRange::new(before.start(), after_range.end()))
+    }
+
+    /// Returns the kind and range of the last non-trivia token that starts before `offset`.
+    fn token_before(&self, offset: TextSize) -> Option<(TokenKind, TextRange)> {
+        let tokens = self.tokens.bumped();
+        tokens[..tokens.partition_point(|token| token.start() < offset)]
+            .iter()
+            .rev()
+            .find(|token| !token.kind().is_trivia())
+            .map(|token| (token.kind(), token.range()))
+    }
+
+    /// Returns how many brackets enclose the tokens bumped so far.
+    fn bracket_level(&self) -> usize {
+        let mut level = 0usize;
+        for token in self.tokens.bumped() {
+            match token.kind() {
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => level += 1,
+                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                    level = level.saturating_sub(1);
+                }
+                _ => {}
+            }
+        }
+        level
+    }
+
+    /// Returns the innermost bracket enclosing the tokens bumped so far, or `None` if there is
+    /// none or it starts an f-string or t-string replacement field.
+    fn innermost_bracket(&self) -> Option<Bracket> {
+        #[derive(PartialEq)]
+        enum Opener {
+            Bracket(Bracket),
+            InterpolatedString,
+            ReplacementField,
+        }
+        let mut openers = Vec::new();
+        let mut previous = TokenKind::Unknown;
+        for token in self.tokens.bumped() {
+            if token.kind().is_trivia() {
+                continue;
+            }
+            match token.kind() {
+                TokenKind::FStringStart | TokenKind::TStringStart => {
+                    openers.push(Opener::InterpolatedString);
+                }
+                TokenKind::Lbrace if openers.last() == Some(&Opener::InterpolatedString) => {
+                    openers.push(Opener::ReplacementField);
+                }
+                TokenKind::Lpar | TokenKind::Lsqb
+                    if matches!(
+                        previous,
+                        TokenKind::Identifier
+                            | TokenKind::String
+                            | TokenKind::FStringEnd
+                            | TokenKind::TStringEnd
+                            | TokenKind::Rpar
+                            | TokenKind::Rsqb
+                            | TokenKind::Rbrace
+                    ) || previous.is_soft_keyword() =>
+                {
+                    openers.push(Opener::Bracket(Bracket::CallOrSubscript));
+                }
+                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => {
+                    openers.push(Opener::Bracket(Bracket::Display));
+                }
+                TokenKind::Rpar
+                | TokenKind::Rsqb
+                | TokenKind::Rbrace
+                | TokenKind::FStringEnd
+                | TokenKind::TStringEnd => {
+                    openers.pop();
+                }
+                _ => {}
+            }
+            previous = token.kind();
+        }
+        match openers.pop() {
+            Some(Opener::Bracket(bracket)) => Some(bracket),
+            _ => None,
+        }
+    }
+
+    /// Returns the kind of the first non-trivia token that starts at or after `offset`.
+    fn token_kind_after(&self, offset: TextSize) -> TokenKind {
+        self.token_after(offset).0
+    }
+
+    /// Returns the kind and range of the first non-trivia token that starts at or after
+    /// `offset`.
+    fn token_after(&self, offset: TextSize) -> (TokenKind, TextRange) {
+        let tokens = self.tokens.bumped();
+        tokens[tokens.partition_point(|token| token.start() < offset)..]
+            .iter()
+            .find(|token| !token.kind().is_trivia())
+            .map_or_else(
+                || (self.current_token_kind(), self.current_token_range()),
+                |token| (token.kind(), token.range()),
+            )
     }
 
     fn node_range(&self, start: TextSize) -> TextRange {
@@ -640,6 +980,33 @@ impl<'src> Parser<'src> {
         false
     }
 
+    /// Like [`Parser::expect`], for a token that the grammar forces, which is reported as missing
+    /// whatever token is found instead.
+    fn expect_forced(&mut self, expected: TokenKind) -> bool {
+        if self.eat(expected) {
+            return true;
+        }
+
+        self.add_error(
+            ParseErrorType::ExpectedForcedToken {
+                found: self.current_token_kind(),
+                expected,
+            },
+            self.current_token_range(),
+        );
+
+        false
+    }
+
+    /// Re-lexes the current token in the context of a logical line to recover from an unclosed
+    /// bracket.
+    fn re_lex_logical_token(&mut self) {
+        if self.errors.is_empty() && self.first_unclosed_bracket_recovery.is_none() {
+            self.first_unclosed_bracket_recovery = Some(self.current_token_range().start());
+        }
+        self.tokens.re_lex_logical_token();
+    }
+
     fn add_error<T>(&mut self, error: ParseErrorType, ranged: T)
     where
         T: Ranged,
@@ -652,10 +1019,31 @@ impl<'src> Parser<'src> {
 
             if !is_same_location {
                 errors.push(ParseError {
+                    location: reported_range(&error, range),
                     error,
-                    location: range,
                 });
             }
+        }
+
+        fn reported_range(error: &ParseErrorType, range: TextRange) -> TextRange {
+            match error {
+                // A misplaced starred expression or star pattern is reported at its `*`.
+                ParseErrorType::InvalidStarredExpressionUsage
+                | ParseErrorType::InvalidStarPatternUsage => {
+                    TextRange::at(range.start(), TextSize::new(1))
+                }
+                // An unexpected indent is reported at the last character of the indentation.
+                ParseErrorType::UnexpectedIndentation if !range.is_empty() => {
+                    TextRange::at(range.end() - TextSize::new(1), TextSize::new(1))
+                }
+                _ => range,
+            }
+        }
+
+        // The lexer already reported an error for the current token, which comes first. A
+        // string literal that fails to decode was read before it.
+        if self.at(TokenKind::Unknown) && !matches!(error, ParseErrorType::Lexical(_)) {
+            return;
         }
 
         inner(&mut self.errors, error, ranged.range());
@@ -735,7 +1123,7 @@ impl<'src> Parser<'src> {
                 // of an enclosing list, then we try to re-lex in the context of a logical line and
                 // break out of list parsing.
                 if self.is_enclosing_list_element_or_terminator() {
-                    self.tokens.re_lex_logical_token();
+                    self.re_lex_logical_token();
                     break;
                 }
 
@@ -856,7 +1244,7 @@ impl<'src> Parser<'src> {
             // enclosing list, then we try to re-lex in the context of a logical line and break out
             // of list parsing.
             if self.is_enclosing_list_element_or_terminator() {
-                self.tokens.re_lex_logical_token();
+                self.re_lex_logical_token();
                 break;
             }
 
@@ -898,13 +1286,32 @@ impl<'src> Parser<'src> {
             self.bump_any();
         }
 
-        if let Some(trailing_comma_range) = trailing_comma_range {
-            if !recovery_context_kind.allow_trailing_comma() {
-                self.add_error(
-                    ParseErrorType::OtherError("Trailing comma not allowed".to_string()),
-                    trailing_comma_range,
-                );
-            }
+        if let Some(trailing_comma_range) = trailing_comma_range
+            && !recovery_context_kind.allow_trailing_comma()
+        {
+            // Only `from ... import` names before the newline and `with` items before the `:` have
+            // a rule for a trailing comma. Otherwise parsing fails at the token after the comma.
+            let (error, range) = match recovery_context_kind {
+                RecoveryContextKind::ImportFromAsNames(Parenthesized::No)
+                    if self.at(TokenKind::Newline) =>
+                {
+                    (
+                        ParseErrorType::OtherError(
+                            "trailing comma not allowed without surrounding parentheses"
+                                .to_string(),
+                        ),
+                        self.current_token_range(),
+                    )
+                }
+                RecoveryContextKind::WithItems(_) if self.at(TokenKind::Colon) => {
+                    (ParseErrorType::TrailingCommaInWith, trailing_comma_range)
+                }
+                _ => (
+                    ParseErrorType::OtherError("invalid syntax".to_string()),
+                    self.current_token_range(),
+                ),
+            };
+            self.add_error(error, range);
         }
 
         self.recovery_context = saved_context;
@@ -928,6 +1335,8 @@ impl<'src> Parser<'src> {
         ParserCheckpoint {
             tokens: self.tokens.checkpoint(),
             errors_position: self.errors.len(),
+            had_deferred_starred_unpacking_error: self.deferred_starred_unpacking_error.is_some(),
+            had_standalone_case_error: self.standalone_case_error.is_some(),
             unsupported_syntax_errors_position: self.unsupported_syntax_errors.len(),
             current_token_id: self.current_token_id,
             prev_token_end: self.prev_token_end,
@@ -940,6 +1349,8 @@ impl<'src> Parser<'src> {
         let ParserCheckpoint {
             tokens,
             errors_position,
+            had_deferred_starred_unpacking_error,
+            had_standalone_case_error,
             unsupported_syntax_errors_position,
             current_token_id,
             prev_token_end,
@@ -948,6 +1359,12 @@ impl<'src> Parser<'src> {
 
         self.tokens.rewind(tokens);
         self.errors.truncate(errors_position);
+        if !had_deferred_starred_unpacking_error {
+            self.deferred_starred_unpacking_error = None;
+        }
+        if !had_standalone_case_error {
+            self.standalone_case_error = None;
+        }
         self.unsupported_syntax_errors
             .truncate(unsupported_syntax_errors_position);
         self.current_token_id = current_token_id;
@@ -1026,6 +1443,8 @@ impl IpyEscapeContext {
 struct ParserCheckpoint {
     tokens: TokenSourceCheckpoint,
     errors_position: usize,
+    had_deferred_starred_unpacking_error: bool,
+    had_standalone_case_error: bool,
     unsupported_syntax_errors_position: usize,
     current_token_id: TokenId,
     prev_token_end: TextSize,
@@ -1376,7 +1795,13 @@ impl RecoveryContextKind {
                 if parenthesized.is_yes() {
                     p.at(TokenKind::Rpar).then_some(ListTerminatorKind::Regular)
                 } else {
-                    p.at_sequence_end().then_some(ListTerminatorKind::Regular)
+                    // test_err aug_assign_stmt_unparenthesized_tuple_target
+                    // a, b += 1
+                    (p.at_sequence_end()
+                        || p.current_token_kind()
+                            .as_augmented_assign_operator()
+                            .is_some())
+                    .then_some(ListTerminatorKind::Regular)
                 }
             }
             RecoveryContextKind::SequenceMatchPattern(parentheses) => match parentheses {
@@ -1506,9 +1931,10 @@ impl RecoveryContextKind {
             RecoveryContextKind::DeleteTargets => p.at_expr(),
             RecoveryContextKind::Identifiers => p.at_identifier_or_soft_keyword(),
             RecoveryContextKind::Parameters(_) => {
+                // A `(` is an element only to report parenthesized parameters.
                 matches!(
                     p.current_token_kind(),
-                    TokenKind::Star | TokenKind::DoubleStar | TokenKind::Slash
+                    TokenKind::Star | TokenKind::DoubleStar | TokenKind::Slash | TokenKind::Lpar
                 ) || p.at_identifier_or_soft_keyword()
             }
             RecoveryContextKind::WithItems(_) => p.at_expr(),
@@ -1528,91 +1954,37 @@ impl RecoveryContextKind {
                 if p.at(TokenKind::Indent) {
                     ParseErrorType::UnexpectedIndentation
                 } else {
-                    ParseErrorType::OtherError("Expected a statement".to_string())
+                    ParseErrorType::OtherError("invalid syntax".to_string())
                 }
             }
-            RecoveryContextKind::Elif => ParseErrorType::OtherError(
-                "Expected an `elif` or `else` clause, or the end of the `if` statement."
-                    .to_string(),
-            ),
-            RecoveryContextKind::Except => ParseErrorType::OtherError(
-                "Expected an `except` or `finally` clause or the end of the `try` statement."
-                    .to_string(),
-            ),
-            RecoveryContextKind::AssignmentTargets => {
-                if p.current_token_kind().is_keyword() {
-                    ParseErrorType::OtherError(
-                        "The keyword is not allowed as a variable declaration name".to_string(),
-                    )
-                } else {
-                    ParseErrorType::OtherError("Expected an assignment target".to_string())
-                }
+            RecoveryContextKind::Elif
+            | RecoveryContextKind::Except
+            | RecoveryContextKind::AssignmentTargets
+            | RecoveryContextKind::TypeParams
+            | RecoveryContextKind::ImportFromAsNames(_)
+            | RecoveryContextKind::ImportNames
+            | RecoveryContextKind::Slices
+            | RecoveryContextKind::ListElements
+            | RecoveryContextKind::SetElements
+            | RecoveryContextKind::DictElements
+            | RecoveryContextKind::TupleElements(_)
+            | RecoveryContextKind::SequenceMatchPattern(_)
+            | RecoveryContextKind::MatchPatternMapping
+            | RecoveryContextKind::MatchPatternClassArguments
+            | RecoveryContextKind::Arguments
+            | RecoveryContextKind::DeleteTargets
+            | RecoveryContextKind::Identifiers
+            | RecoveryContextKind::Parameters(_)
+            | RecoveryContextKind::WithItems(_) => {
+                ParseErrorType::OtherError("invalid syntax".to_string())
             }
-            RecoveryContextKind::TypeParams => ParseErrorType::OtherError(
-                "Expected a type parameter or the end of the type parameter list".to_string(),
-            ),
-            RecoveryContextKind::ImportFromAsNames(parenthesized) => {
-                if parenthesized.is_yes() {
-                    ParseErrorType::OtherError("Expected an import name or a ')'".to_string())
-                } else {
-                    ParseErrorType::OtherError("Expected an import name".to_string())
-                }
-            }
-            RecoveryContextKind::ImportNames => {
-                ParseErrorType::OtherError("Expected an import name".to_string())
-            }
-            RecoveryContextKind::Slices => ParseErrorType::OtherError(
-                "Expected an expression or the end of the slice list".to_string(),
-            ),
-            RecoveryContextKind::ListElements => {
-                ParseErrorType::OtherError("Expected an expression or a ']'".to_string())
-            }
-            RecoveryContextKind::SetElements | RecoveryContextKind::DictElements => {
-                ParseErrorType::OtherError("Expected an expression or a '}'".to_string())
-            }
-            RecoveryContextKind::TupleElements(parenthesized) => {
-                if parenthesized.is_yes() {
-                    ParseErrorType::OtherError("Expected an expression or a ')'".to_string())
-                } else {
-                    ParseErrorType::OtherError("Expected an expression".to_string())
-                }
-            }
-            RecoveryContextKind::SequenceMatchPattern(_) => ParseErrorType::OtherError(
-                "Expected a pattern or the end of the sequence pattern".to_string(),
-            ),
-            RecoveryContextKind::MatchPatternMapping => ParseErrorType::OtherError(
-                "Expected a mapping pattern or the end of the mapping pattern".to_string(),
-            ),
-            RecoveryContextKind::MatchPatternClassArguments => {
-                ParseErrorType::OtherError("Expected a pattern or a ')'".to_string())
-            }
-            RecoveryContextKind::Arguments => {
-                ParseErrorType::OtherError("Expected an expression or a ')'".to_string())
-            }
-            RecoveryContextKind::DeleteTargets => {
-                ParseErrorType::OtherError("Expected a delete target".to_string())
-            }
-            RecoveryContextKind::Identifiers => {
-                ParseErrorType::OtherError("Expected an identifier".to_string())
-            }
-            RecoveryContextKind::Parameters(_) => ParseErrorType::OtherError(
-                "Expected a parameter or the end of the parameter list".to_string(),
-            ),
-            RecoveryContextKind::WithItems(with_item_kind) => match with_item_kind {
-                WithItemKind::Parenthesized => {
-                    ParseErrorType::OtherError("Expected an expression or a ')'".to_string())
-                }
-                _ => ParseErrorType::OtherError(
-                    "Expected an expression or the end of the with item list".to_string(),
-                ),
-            },
             RecoveryContextKind::InterpolatedStringElements(kind) => match kind {
                 InterpolatedStringElementsKind::Regular(string_kind) => ParseErrorType::OtherError(
-                    format!("Expected an element of or the end of the {string_kind}"),
+                    format!("expected an element of or the end of the {string_kind}"),
                 ),
                 InterpolatedStringElementsKind::FormatSpec(string_kind) => {
                     ParseErrorType::OtherError(format!(
-                        "Expected an {string_kind} element or a '}}'"
+                        "expected an {string_kind} element or a '}}'"
                     ))
                 }
             },
@@ -1817,4 +2189,252 @@ impl RecoveryContext {
                 .expect("Expected context to be of a single kind.")
         })
     }
+}
+
+/// Returns the 1-based line number of `offset` in `source`.
+///
+/// `\n`, `\r\n`, and a lone `\r` each count as one line break.
+fn line_number(source: &str, offset: TextSize) -> u32 {
+    let text = &source[..offset.to_usize()];
+    let newlines =
+        text.matches('\n').count() + text.matches('\r').count() - text.matches("\r\n").count();
+    u32::try_from(newlines + 1).unwrap()
+}
+
+/// Moves the error that stops parsing first to the front of `errors`.
+///
+/// The source is tokenized again without the parser's error recovery, and its first tokenizer
+/// error is compared with the first error found by the parser, other than a tokenizer error. A
+/// tokenizer error detected before that error stops parsing there. One detected after it is still
+/// reported, because the rest of the source is tokenized once parsing failed, except:
+/// - an error detected inside an f-string or t-string keeps the parser's error;
+/// - an unexpected indent is reported without tokenizing the rest of the source;
+/// - a bracket that is never closed wins over an error on a later line. On the same line, it wins
+///   over an error at or after it when parsing reads ahead from the error to the end of the
+///   source, which it does unless a `:`, a `;` or an unknown token follows. An error found by
+///   recovering from an unclosed bracket is placed at the token that started the recovery,
+///   `unclosed_bracket_recovery`.
+fn prioritize_tokenizer_error(
+    errors: &mut Vec<ParseError>,
+    source: &str,
+    mode: Mode,
+    start_offset: TextSize,
+    unclosed_bracket_recovery: Option<TextSize>,
+) {
+    // The lexer reports every tokenizer error, so a source without errors has none to find.
+    if errors.is_empty() {
+        return;
+    }
+    let is_tokenizer_error = |error: &ParseError| matches!(&error.error, ParseErrorType::Lexical(lexical) if lexical.is_tokenizer_error());
+    let first = errors
+        .iter()
+        .find(|error| !is_tokenizer_error(error))
+        .cloned();
+
+    let mut lexer = Lexer::new(source, mode, start_offset);
+    // The starts of the tokens at which parsing stops without reading ahead.
+    let mut stops = Vec::new();
+    let mut replacement_hint = ReplacementFieldHint::new(first.as_ref());
+    let mut replacement_hint_wins = false;
+    let (tokenizer_error, in_interpolated_string, detected) = loop {
+        let replacement_field = lexer.replacement_field();
+        let in_interpolated_string = lexer.in_interpolated_string();
+        let previous_errors = lexer.errors().len();
+        let kind = lexer.next_token();
+        if let Some(error) = lexer.errors()[previous_errors..]
+            .iter()
+            .find(|error| error.error().is_tokenizer_error())
+        {
+            replacement_hint_wins =
+                replacement_hint.is_unclosed_field_hint(error.error(), replacement_field);
+            // A missing closing brace or a bracket that closes a replacement field is found at
+            // the token that shows it.
+            let detected = match error.error() {
+                LexicalErrorType::FStringError(
+                    InterpolatedStringErrorType::UnclosedLbrace
+                    | InterpolatedStringErrorType::UnclosedLbraceOnLine { .. }
+                    | InterpolatedStringErrorType::UnmatchedBracket(_),
+                )
+                | LexicalErrorType::TStringError(
+                    InterpolatedStringErrorType::UnclosedLbrace
+                    | InterpolatedStringErrorType::UnclosedLbraceOnLine { .. }
+                    | InterpolatedStringErrorType::UnmatchedBracket(_),
+                ) => error.location().start(),
+                _ => lexer.offset(),
+            };
+            break (error.clone(), in_interpolated_string, detected);
+        }
+        replacement_hint.token(kind, lexer.current_range(), replacement_field);
+        if matches!(
+            kind,
+            TokenKind::Colon | TokenKind::Semi | TokenKind::Unknown
+        ) {
+            stops.push(lexer.current_range().start());
+        }
+        if kind == TokenKind::EndOfFile {
+            if let Some(start) = replacement_hint.unclosed_format_spec {
+                let error = LexicalError::new(
+                    LexicalErrorType::UnclosedBracket {
+                        opening: '{',
+                        incomplete: false,
+                    },
+                    TextRange::empty(start),
+                );
+                break (error, false, lexer.offset());
+            }
+            return;
+        }
+    };
+
+    let Some(first) = first else {
+        move_to_front(errors, ParseError::from(tokenizer_error));
+        return;
+    };
+    let first_start = match &first.error {
+        ParseErrorType::MissingCommaAfterConcatenatedLiteral {
+            expression_range, ..
+        } => expression_range.start(),
+        _ => first.location.start(),
+    };
+    let error_start = match tokenizer_error.error() {
+        LexicalErrorType::UnclosedBracket { .. } => {
+            unclosed_bracket_recovery.map_or(first_start, |start| start.max(first_start))
+        }
+        _ => first_start,
+    };
+    // An escape sequence error is found when its string is parsed, before the end of the
+    // source shows an unclosed bracket.
+    let escape_error = matches!(
+        first.error,
+        ParseErrorType::Lexical(
+            LexicalErrorType::UnicodeEscapeError { .. } | LexicalErrorType::BytesEscapeError { .. }
+        )
+    );
+    let wins = replacement_hint_wins
+        || detected <= first_start
+        || (!in_interpolated_string
+            && !escape_error
+            && match tokenizer_error.error() {
+                LexicalErrorType::UnclosedBracket { .. } => {
+                    let bracket_start = tokenizer_error.location().start();
+                    bracket_start <= error_start
+                        && (line_number(source, bracket_start) < line_number(source, error_start)
+                            || stops.iter().all(|stop| *stop < first_start))
+                }
+                _ => !matches!(first.error, ParseErrorType::UnexpectedIndentation),
+            });
+    if !wins {
+        move_to_front(errors, first);
+        return;
+    }
+    // A bracket reported in place of an error before the end of the source can't be closed by
+    // more input.
+    let front = match *tokenizer_error.error() {
+        LexicalErrorType::UnclosedBracket {
+            opening,
+            incomplete: true,
+        } if error_start.to_usize() < source.trim_end().len() => {
+            errors.retain(|error| *error != ParseError::from(tokenizer_error.clone()));
+            LexicalError::new(
+                LexicalErrorType::UnclosedBracket {
+                    opening,
+                    incomplete: false,
+                },
+                tokenizer_error.location(),
+            )
+        }
+        _ => tokenizer_error,
+    };
+    move_to_front(errors, ParseError::from(front));
+}
+
+/// Tracks the grammar boundaries after an expression hint while the unrecovered token stream
+/// is read. A replacement field keeps reading to its separator; an inner display or a debug /
+/// conversion separator can already establish the hint before a later missing brace is found.
+struct ReplacementFieldHint {
+    range: Option<TextRange>,
+    field: Option<TextSize>,
+    stopped: bool,
+    unclosed_format_spec: Option<TextSize>,
+}
+impl ReplacementFieldHint {
+    fn new(first: Option<&ParseError>) -> Self {
+        let range = first.and_then(|error| match &error.error {
+            ParseErrorType::MissingCommaAfterConcatenatedLiteral {
+                expression_range, ..
+            } => Some(*expression_range),
+            ParseErrorType::OtherError(message)
+                if matches!(
+                    message.as_str(),
+                    "invalid syntax. Perhaps you forgot a comma?"
+                        | "invalid syntax. Is this intended to be part of the string?"
+                ) =>
+            {
+                Some(error.location)
+            }
+            _ => None,
+        });
+        Self {
+            range,
+            field: None,
+            stopped: false,
+            unclosed_format_spec: None,
+        }
+    }
+
+    fn token(&mut self, kind: TokenKind, range: TextRange, field: Option<(TextSize, bool)>) {
+        let Some(hint) = self.range else {
+            return;
+        };
+        if range.contains(hint.start()) {
+            self.field = field.map(|(start, _)| start);
+        }
+        if range.start() < hint.end() || self.field.is_none() {
+            return;
+        }
+        // The hint covers both expressions. A later expression token establishes the hint;
+        // only the format-specifier and string-end tokens still belong to this field.
+        if !kind.is_trivia()
+            && !matches!(
+                kind,
+                TokenKind::Colon
+                    | TokenKind::FStringMiddle
+                    | TokenKind::TStringMiddle
+                    | TokenKind::FStringEnd
+                    | TokenKind::TStringEnd
+                    | TokenKind::EndOfFile
+            )
+        {
+            self.stopped = true;
+        }
+        if kind.is_interpolated_string_end() && !self.stopped {
+            self.unclosed_format_spec = field
+                .filter(|(start, format)| *format && Some(*start) == self.field)
+                .map(|(start, _)| start);
+        }
+    }
+
+    fn is_unclosed_field_hint(
+        &self,
+        error: &LexicalErrorType,
+        field: Option<(TextSize, bool)>,
+    ) -> bool {
+        self.field.is_some()
+            && self.field == field.map(|(start, _)| start)
+            && !self.stopped
+            && matches!(
+                error,
+                LexicalErrorType::FStringError(
+                    InterpolatedStringErrorType::UnclosedLbraceOnLine { .. }
+                ) | LexicalErrorType::TStringError(
+                    InterpolatedStringErrorType::UnclosedLbraceOnLine { .. }
+                )
+            )
+    }
+}
+
+/// Moves `error` to the front of `errors`, removing an equal error elsewhere.
+fn move_to_front(errors: &mut Vec<ParseError>, error: ParseError) {
+    errors.retain(|other| *other != error);
+    errors.insert(0, error);
 }

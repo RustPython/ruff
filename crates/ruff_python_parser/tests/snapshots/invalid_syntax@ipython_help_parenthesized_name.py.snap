@@ -35,6 +35,7 @@ Module(
                 },
             ),
         ],
+        runtime_body: None,
     },
 )
 ```
@@ -43,7 +44,7 @@ Module(
   |
 1 | # parse_options: {"mode": "ipython"}
 2 | (x)?
-  |    ^ Syntax Error: Help end escape command cannot be applied on a parenthesized expression
+  |    ^ Syntax Error: help end escape command cannot be applied on a parenthesized expression
 3 | (x)[0]?
 4 | (x).attr??
   |
@@ -53,7 +54,7 @@ Module(
 1 | # parse_options: {"mode": "ipython"}
 2 | (x)?
 3 | (x)[0]?
-  |       ^ Syntax Error: Help end escape command cannot be applied on a parenthesized expression
+  |       ^ Syntax Error: help end escape command cannot be applied on a parenthesized expression
 4 | (x).attr??
   |
 
@@ -62,4 +63,4 @@ Module(
 2 | (x)?
 3 | (x)[0]?
 4 | (x).attr??
-  |         ^^ Syntax Error: Help end escape command cannot be applied on a parenthesized expression
+  |         ^^ Syntax Error: help end escape command cannot be applied on a parenthesized expression

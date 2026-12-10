@@ -196,6 +196,8 @@ pub(crate) fn unnecessary_literal_constructor(
                 keywords,
                 range: _,
                 node_index: _,
+                runtime_args: _,
+                runtime_bases: _,
             },
         range_start: _,
         node_index: _,

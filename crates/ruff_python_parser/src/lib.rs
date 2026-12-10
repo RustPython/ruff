@@ -64,11 +64,57 @@
 //! [lexer]: crate::lexer
 
 pub use crate::error::{
-    InterpolatedStringErrorType, LexicalErrorType, ParseError, ParseErrorType,
-    UnsupportedSyntaxError, UnsupportedSyntaxErrorKind,
+    BlockClause, ExpressionKind, InterpolatedStringErrorType, LexicalErrorType, NumberLiteralKind,
+    ParseError, ParseErrorType, UnicodeEscapeErrorKind, UnsupportedSyntaxError,
+    UnsupportedSyntaxErrorKind,
 };
 pub use crate::parser::ParseOptions;
 pub use crate::string::escape_sequence_ranges;
+
+/// A per-parse Unicode character-name provider for embedded interpreters.
+///
+/// Preparation runs when a non-raw, non-bytes literal actually decodes `\N`, before
+/// validating its braces or name. Implementations should cache preparation for this parse,
+/// including failure: parser recovery may decode a literal more than once. No provider is retained after parsing.
+/// Names are passed as UTF-8 bytes, without case folding or normalization.
+/// Like numeric escapes, surrogate code points are represented by the replacement character
+/// in the scalar-only AST; this interface does not add surrogate-preserving strings.
+pub trait UnicodeNameProvider: std::fmt::Debug {
+    /// Load the database, or report the interpreter's Unicode name import failure.
+    fn prepare(&self) -> Result<(), UnicodeNameProviderUnavailable>;
+    /// Resolve one character name after preparation, excluding named sequences.
+    fn lookup(&self, name: &[u8]) -> Option<u32>;
+}
+
+/// Interpreter effects executed at string-decoding boundaries.
+///
+/// A runtime is borrowed only for this parse. Diagnostic reparses should share the same
+/// session cache so that module preparation and emitted warnings are not repeated.
+pub trait ParseRuntime: UnicodeNameProvider {
+    /// Called after a literal (or f/t-string literal fragment) has decoded successfully.
+    /// `source` is the undecoded content of that literal, without its quote delimiters.
+    /// An error aborts interpreter effects and survives grammar backtracking.
+    fn literal_decoded(
+        &self,
+        _source: &str,
+        _flags: ruff_python_ast::AnyStringFlags,
+        _range: ruff_text_size::TextRange,
+    ) -> Result<(), ParseError> {
+        Ok(())
+    }
+}
+
+/// The interpreter could not load its Unicode character-name database.
+#[derive(Debug, Clone, Copy)]
+pub struct UnicodeNameProviderUnavailable;
+
+impl std::fmt::Display for UnicodeNameProviderUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("\\N escapes not supported (can't load unicodedata module)")
+    }
+}
+
+impl std::error::Error for UnicodeNameProviderUnavailable {}
 
 use crate::parser::Parser;
 
@@ -291,6 +337,17 @@ pub fn parse_unchecked(source: &str, options: ParseOptions) -> Parsed<Mod> {
     Parser::new(source, options).parse()
 }
 
+/// Parse with interpreter-owned Unicode names and literal-warning dispatch.
+/// Decoder and runtime callback failures abort interpreter effects even when grammar
+/// diagnostics rewind. Existing parsing APIs use the built-in database without callbacks.
+pub fn parse_unchecked_with_runtime(
+    source: &str,
+    options: ParseOptions,
+    provider: &dyn ParseRuntime,
+) -> Parsed<Mod> {
+    Parser::new(source, options).with_runtime(provider).parse()
+}
+
 /// Parse the given Python source code using the specified [`PySourceType`].
 pub fn parse_unchecked_source(source: &str, source_type: PySourceType) -> Parsed<ModModule> {
     // SAFETY: Safe because `PySourceType` always parses to a `ModModule`
@@ -379,6 +436,7 @@ pub fn parse_cells_unchecked(
         node_index: AtomicNodeIndex::NONE,
         range: TextRange::up_to(source.text_len()),
         body,
+        runtime_body: None,
     };
     Parsed::new(
         module,
@@ -627,6 +685,9 @@ pub enum Mode {
     /// The code consists of a sequence of statements.
     Module,
 
+    /// One interactive input: a simple statement group or a compound statement plus newline.
+    Single,
+
     /// The code consists of a single expression.
     Expression,
 
@@ -658,7 +719,8 @@ impl std::str::FromStr for Mode {
     type Err = ModeParseError;
     fn from_str(s: &str) -> Result<Self, ModeParseError> {
         match s {
-            "exec" | "single" => Ok(Mode::Module),
+            "exec" => Ok(Mode::Module),
+            "single" => Ok(Mode::Single),
             "eval" => Ok(Mode::Expression),
             "ipython" => Ok(Mode::Ipython),
             _ => Err(ModeParseError),

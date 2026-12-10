@@ -28,8 +28,14 @@ impl<'src> TokenSource<'src> {
     }
 
     /// Create a new token source from the given source code which starts at the given offset.
-    pub(crate) fn from_source(source: &'src str, mode: Mode, start_offset: TextSize) -> Self {
-        let lexer = Lexer::new(source, mode, start_offset);
+    pub(crate) fn from_source(
+        source: &'src str,
+        mode: Mode,
+        start_offset: TextSize,
+        dont_imply_dedent: bool,
+    ) -> Self {
+        let lexer =
+            Lexer::new(source, mode, start_offset).with_dont_imply_dedent(dont_imply_dedent);
         let mut source = TokenSource::new(lexer, source, start_offset);
 
         // Initialize the token source so that the current token is set correctly.
@@ -59,6 +65,13 @@ impl<'src> TokenSource<'src> {
     /// Returns the flags for the current token.
     pub(crate) const fn current_flags(&self) -> TokenFlags {
         self.lexer.current_flags()
+    }
+
+    /// Returns `true` if the lexer found an error that stops tokenization in `range`.
+    pub(crate) fn has_tokenizer_error_in(&self, range: TextRange) -> bool {
+        self.lexer.errors().iter().any(|error| {
+            range.contains_inclusive(error.location().start()) && error.error().is_tokenizer_error()
+        })
     }
 
     /// Calls the underlying [`re_lex_logical_token`] method on the lexer with the new lexer
@@ -210,6 +223,11 @@ impl<'src> TokenSource<'src> {
 
         self.lexer.rewind(lexer_checkpoint);
         self.tokens.truncate(tokens_position);
+    }
+
+    /// Returns the tokens bumped so far, including the trivia tokens.
+    pub(crate) fn bumped(&self) -> &[Token] {
+        &self.tokens
     }
 
     /// Returns a slice of [`Token`] that are within the given `range`.

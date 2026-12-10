@@ -339,6 +339,7 @@ impl<'a> ReFunc<'a> {
             operands: Box::new([left.clone(), right.clone()]),
             range: TextRange::default(),
             node_index: ruff_python_ast::AtomicNodeIndex::NONE,
+            runtime_comparators: None,
         })
     }
 
@@ -359,6 +360,8 @@ impl<'a> ReFunc<'a> {
                 keywords: std::iter::empty().collect(),
                 range: TextRange::default(),
                 node_index: ruff_python_ast::AtomicNodeIndex::NONE,
+                runtime_args: None,
+                runtime_bases: None,
             },
             range_start: ruff_text_size::TextSize::default(),
             node_index: ruff_python_ast::AtomicNodeIndex::NONE,

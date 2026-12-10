@@ -39,6 +39,8 @@ Module(
                                         node_index: NodeIndex(None),
                                     },
                                     annotation: None,
+                                    runtime_type_comment: None,
+                                    runtime_type_comment_bytes: None,
                                 },
                                 default: None,
                             },
@@ -46,6 +48,7 @@ Module(
                         vararg: None,
                         kwonlyargs: [],
                         kwarg: None,
+                        runtime_defaults: None,
                     },
                     returns: None,
                     body: [
@@ -95,6 +98,8 @@ Module(
                                                 ),
                                                 ifs: [],
                                                 is_async: false,
+                                                runtime_ifs: None,
+                                                runtime_is_async: None,
                                             },
                                         ],
                                         parenthesized: true,
@@ -146,6 +151,8 @@ Module(
                                                 ),
                                                 ifs: [],
                                                 is_async: false,
+                                                runtime_ifs: None,
+                                                runtime_is_async: None,
                                             },
                                         ],
                                         parenthesized: true,
@@ -213,10 +220,13 @@ Module(
                                                         ],
                                                         ctx: Load,
                                                         parenthesized: true,
+                                                        runtime_elts: None,
                                                     },
                                                 ),
                                                 ifs: [],
                                                 is_async: false,
+                                                runtime_ifs: None,
+                                                runtime_is_async: None,
                                             },
                                         ],
                                         parenthesized: true,
@@ -225,6 +235,10 @@ Module(
                             },
                         ),
                     ],
+                    runtime_decorator_list: None,
+                    runtime_type_comment: None,
+                    runtime_type_comment_bytes: None,
+                    runtime_body: None,
                 },
             ),
             FunctionDef(
@@ -256,6 +270,8 @@ Module(
                                         node_index: NodeIndex(None),
                                     },
                                     annotation: None,
+                                    runtime_type_comment: None,
+                                    runtime_type_comment_bytes: None,
                                 },
                                 default: None,
                             },
@@ -263,6 +279,7 @@ Module(
                         vararg: None,
                         kwonlyargs: [],
                         kwarg: None,
+                        runtime_defaults: None,
                     },
                     returns: None,
                     body: [
@@ -312,6 +329,8 @@ Module(
                                                 ),
                                                 ifs: [],
                                                 is_async: true,
+                                                runtime_ifs: None,
+                                                runtime_is_async: None,
                                             },
                                         ],
                                         parenthesized: true,
@@ -365,6 +384,8 @@ Module(
                                                 ),
                                                 ifs: [],
                                                 is_async: true,
+                                                runtime_ifs: None,
+                                                runtime_is_async: None,
                                             },
                                         ],
                                         parenthesized: true,
@@ -373,9 +394,14 @@ Module(
                             },
                         ),
                     ],
+                    runtime_decorator_list: None,
+                    runtime_type_comment: None,
+                    runtime_type_comment_bytes: None,
+                    runtime_body: None,
                 },
             ),
         ],
+        runtime_body: None,
     },
 )
 ```
@@ -413,7 +439,7 @@ Module(
 2 |     (yield item for item in items)
 3 |     (yield from item for item in items)
 4 |     (yield x for x in (yield, 1))
-  |                        ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
+  |                        ^^^^^ Syntax Error: yield expression cannot be used here
 5 |
 6 | async def generate_async(items):
   |
@@ -431,4 +457,4 @@ Module(
 6 | async def generate_async(items):
 7 |     (yield item async for item in items)
 8 |     (yield item async item in items)
-  |                       ^^^^ Syntax Error: Expected `for`, found identifier
+  |                       ^^^^ Syntax Error: invalid syntax

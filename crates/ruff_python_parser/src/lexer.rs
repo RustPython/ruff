@@ -17,9 +17,13 @@ use ruff_python_trivia::is_python_whitespace;
 use ruff_text_size::{TextLen, TextRange, TextSize};
 
 use crate::Mode;
-use crate::error::{InterpolatedStringErrorType, LexicalError, LexicalErrorType};
+use crate::error::{
+    InterpolatedStringErrorType, LexicalError, LexicalErrorType, NumberLiteralKind,
+};
 use crate::lexer::cursor::{Cursor, EOF_CHAR};
-use crate::lexer::indentation::{Indentation, Indentations, IndentationsCheckpoint};
+use crate::lexer::indentation::{
+    Indentation, IndentationError, Indentations, IndentationsCheckpoint,
+};
 use crate::lexer::interpolated_string::{
     InterpolatedStringContext, InterpolatedStrings, InterpolatedStringsCheckpoint,
 };
@@ -58,12 +62,20 @@ pub struct Lexer<'src> {
     /// The lexer is within a parenthesized context if the value is greater than 0.
     nesting: u32,
 
+    /// The opening brackets that are not closed yet, innermost last. It holds the innermost
+    /// `nesting` brackets; the implicit outer parentheses of
+    /// [`Mode::ParenthesizedExpression`] have no entry.
+    brackets: Vec<OpenBracket>,
+
     /// A stack of indentation representing the current indentation level.
     indentations: Indentations,
     pending_indentation: Option<Indentation>,
 
     /// Lexer mode.
     mode: Mode,
+    dont_imply_dedent: bool,
+    single_parsing_started: bool,
+    single_eof_dedents: bool,
 
     /// F-string and t-string contexts.
     interpolated_strings: InterpolatedStrings,
@@ -98,9 +110,13 @@ impl<'src> Lexer<'src> {
             current_range: TextRange::empty(start_offset),
             current_flags: TokenFlags::empty(),
             nesting,
+            brackets: Vec::new(),
             indentations: Indentations::default(),
             pending_indentation: None,
             mode,
+            dont_imply_dedent: false,
+            single_parsing_started: false,
+            single_eof_dedents: false,
             interpolated_strings: InterpolatedStrings::default(),
             errors: Vec::new(),
         };
@@ -113,6 +129,11 @@ impl<'src> Lexer<'src> {
         }
 
         lexer
+    }
+
+    pub(crate) fn with_dont_imply_dedent(mut self, dont_imply_dedent: bool) -> Self {
+        self.dont_imply_dedent = dont_imply_dedent;
+        self
     }
 
     /// Returns the kind of the current token.
@@ -140,11 +161,41 @@ impl<'src> Lexer<'src> {
         TokenKind::Unknown
     }
 
+    /// Pushes an indentation error for the current line.
+    ///
+    /// An unmatched dedent is reported at the end of the line, tab and depth errors at its start.
+    fn push_indentation_error(&mut self, error: IndentationError) -> TokenKind {
+        let offset = self.offset().to_usize();
+        let line_start = self.source[..offset]
+            .rfind(['\n', '\r'])
+            .map_or(0, |index| index + 1);
+        let line_end = self.source[offset..]
+            .find(['\n', '\r'])
+            .map_or(self.source.len(), |index| offset + index);
+        let (error, position) = match error {
+            IndentationError::UnmatchedDedent => (LexicalErrorType::IndentationError, line_end),
+            IndentationError::InconsistentTabs => (LexicalErrorType::TabError, line_start),
+            IndentationError::TooDeep => (LexicalErrorType::TooDeepIndentation, line_start),
+        };
+        let range = TextRange::empty(TextSize::try_from(position).unwrap());
+        self.push_error(LexicalError::new(error, range));
+        // The token keeps covering the indentation.
+        self.current_range = self.token_range();
+        TokenKind::Unknown
+    }
+
     /// Lex the next token.
     pub fn next_token(&mut self) -> TokenKind {
         // `lex_token` marks the start on the path that lexes each token.
         self.current_flags = TokenFlags::empty();
         self.current_kind = self.lex_token();
+        if self.mode == Mode::Single
+            && !self.current_kind.is_trivia()
+            && !matches!(self.current_kind, TokenKind::EndOfFile)
+            && !self.single_eof_dedents
+        {
+            self.single_parsing_started = true;
+        }
         // For `Unknown` token, the `push_error` method updates the current range.
         if !matches!(self.current_kind, TokenKind::Unknown) {
             self.current_range = self.token_range();
@@ -155,9 +206,12 @@ impl<'src> Lexer<'src> {
     fn lex_token(&mut self) -> TokenKind {
         if let Some(interpolated_string) = self.interpolated_strings.current() {
             if !interpolated_string.is_in_interpolation(self.nesting) {
+                let nesting = interpolated_string.nesting();
                 self.cursor.start_token();
                 if let Some(token) = self.lex_interpolated_string_middle_or_end() {
                     if token.is_interpolated_string_end() {
+                        // Brackets left open in a replacement field end with the string.
+                        self.reset_nesting(nesting);
                         self.interpolated_strings.pop();
                     }
                     return token;
@@ -173,21 +227,13 @@ impl<'src> Lexer<'src> {
             match self.indentations.current().try_compare(indentation) {
                 Ok(Ordering::Greater) => {
                     self.pending_indentation = Some(indentation);
-                    if self.indentations.dedent_one(indentation).is_err() {
-                        return self.push_error(LexicalError::new(
-                            LexicalErrorType::IndentationError,
-                            self.token_range(),
-                        ));
+                    if let Err(error) = self.indentations.dedent_one(indentation) {
+                        return self.push_indentation_error(error);
                     }
                     return TokenKind::Dedent;
                 }
                 Ok(_) => {}
-                Err(_) => {
-                    return self.push_error(LexicalError::new(
-                        LexicalErrorType::IndentationError,
-                        self.token_range(),
-                    ));
-                }
+                Err(error) => return self.push_indentation_error(error),
             }
         }
 
@@ -247,14 +293,12 @@ impl<'src> Lexer<'src> {
                     } else if !self.cursor.eat_char('\n') {
                         return Some(self.push_error(LexicalError::new(
                             LexicalErrorType::LineContinuationError,
-                            TextRange::at(self.offset() - '\\'.text_len(), '\\'.text_len()),
+                            TextRange::empty(self.offset()),
                         )));
                     }
                     if self.cursor.is_eof() {
-                        return Some(self.push_error(LexicalError::new(
-                            LexicalErrorType::Eof,
-                            self.token_range(),
-                        )));
+                        let error = self.eof_error(self.token_range());
+                        return Some(self.push_error(error));
                     }
                     // test_ok backslash_continuation_indentation
                     // if True:
@@ -296,7 +340,11 @@ impl<'src> Lexer<'src> {
         }
 
         // Handle indentation if this is a new, not all empty, logical line
-        if !matches!(self.cursor.first(), '\n' | '\r' | '#' | EOF_CHAR) {
+        if !matches!(self.cursor.first(), '\n' | '\r' | '#' | EOF_CHAR)
+            || (self.mode == Mode::Single
+                && self.cursor.is_eof()
+                && self.current_kind != TokenKind::Comment)
+        {
             self.state = State::NonEmptyLogicalLine;
 
             // Set to false so that we don't handle indentation on the next call.
@@ -312,11 +360,8 @@ impl<'src> Lexer<'src> {
             Ok(Ordering::Greater) => {
                 self.pending_indentation = Some(indentation);
 
-                if self.indentations.dedent_one(indentation).is_err() {
-                    return Some(self.push_error(LexicalError::new(
-                        LexicalErrorType::IndentationError,
-                        self.token_range(),
-                    )));
+                if let Err(error) = self.indentations.dedent_one(indentation) {
+                    return Some(self.push_indentation_error(error));
                 }
 
                 // The lexer might've eaten some whitespaces to calculate the `indentation`. For
@@ -341,13 +386,12 @@ impl<'src> Lexer<'src> {
 
             // Indent
             Ok(Ordering::Less) => {
-                self.indentations.indent(indentation);
+                if let Err(error) = self.indentations.indent(indentation) {
+                    return Some(self.push_indentation_error(error));
+                }
                 Some(TokenKind::Indent)
             }
-            Err(_) => Some(self.push_error(LexicalError::new(
-                LexicalErrorType::IndentationError,
-                self.token_range(),
-            ))),
+            Err(error) => Some(self.push_indentation_error(error)),
         }
     }
 
@@ -373,14 +417,11 @@ impl<'src> Lexer<'src> {
                     } else if !self.cursor.eat_char('\n') {
                         return Err(LexicalError::new(
                             LexicalErrorType::LineContinuationError,
-                            TextRange::at(self.offset() - '\\'.text_len(), '\\'.text_len()),
+                            TextRange::empty(self.offset()),
                         ));
                     }
                     if self.cursor.is_eof() {
-                        return Err(LexicalError::new(
-                            LexicalErrorType::Eof,
-                            TextRange::new(whitespace_start, self.offset()),
-                        ));
+                        return Err(self.eof_error(TextRange::new(whitespace_start, self.offset())));
                     }
                 }
                 // Form feed
@@ -512,23 +553,23 @@ impl<'src> Lexer<'src> {
             }
             '~' => TokenKind::Tilde,
             '(' => {
-                self.nesting += 1;
+                self.open_bracket('(');
                 TokenKind::Lpar
             }
             ')' => {
-                self.nesting = self.nesting.saturating_sub(1);
+                self.close_bracket(')');
                 TokenKind::Rpar
             }
             '[' => {
-                self.nesting += 1;
+                self.open_bracket('[');
                 TokenKind::Lsqb
             }
             ']' => {
-                self.nesting = self.nesting.saturating_sub(1);
+                self.close_bracket(']');
                 TokenKind::Rsqb
             }
             '{' => {
-                self.nesting += 1;
+                self.open_bracket('{');
                 TokenKind::Lbrace
             }
             '}' => {
@@ -542,7 +583,7 @@ impl<'src> Lexer<'src> {
                     }
                     interpolated_string.try_end_format_spec(self.nesting);
                 }
-                self.nesting = self.nesting.saturating_sub(1);
+                self.close_bracket('}');
                 TokenKind::Rbrace
             }
             ':' => {
@@ -640,6 +681,13 @@ impl<'src> Lexer<'src> {
     /// Lex an identifier starting with an ASCII character, or a prefixed string.
     fn lex_identifier(&mut self, first: char) -> TokenKind {
         debug_assert!(first.is_ascii());
+        if let Some(error) = self.incompatible_string_prefixes(first) {
+            self.cursor
+                .skip_bytes(error.location().len().to_usize() - first.len_utf8());
+            self.errors.push(error);
+            self.current_range = self.token_range();
+            return TokenKind::Unknown;
+        }
 
         // Classify the ASCII prefix without decoding each character. Any Unicode suffix still
         // needs the full identifier-continuation check below.
@@ -692,6 +740,46 @@ impl<'src> Lexer<'src> {
         TokenKind::Identifier
     }
 
+    /// Returns the error for a string prefix starting with `first` that combines incompatible
+    /// prefixes, such as `ub''`. The error covers the prefix.
+    fn incompatible_string_prefixes(&self, first: char) -> Option<LexicalError> {
+        const PREFIXES: [char; 5] = ['u', 'b', 'r', 'f', 't'];
+        const INCOMPATIBLE: [(char, char); 7] = [
+            ('u', 'b'),
+            ('u', 'r'),
+            ('u', 'f'),
+            ('u', 't'),
+            ('b', 'f'),
+            ('b', 't'),
+            ('f', 't'),
+        ];
+
+        let bit = |prefix: char| PREFIXES.iter().position(|&c| c == prefix).map(|i| 1u8 << i);
+        let mut seen = 0u8;
+        let mut len = TextSize::new(0);
+        let mut chars = std::iter::once(first).chain(self.cursor.rest().chars());
+        loop {
+            let c = chars.next()?;
+            if is_quote(c) {
+                break;
+            }
+            let prefix = bit(c.to_ascii_lowercase())?;
+            if seen & prefix != 0 {
+                return None;
+            }
+            seen |= prefix;
+            len += c.text_len();
+        }
+        let has = |prefix: char| bit(prefix).is_some_and(|prefix| seen & prefix != 0);
+        let (first, second) = INCOMPATIBLE
+            .into_iter()
+            .find(|(first, second)| has(*first) && has(*second))?;
+        Some(LexicalError::new(
+            LexicalErrorType::IncompatibleStringPrefixes { first, second },
+            TextRange::at(self.token_range().start(), len),
+        ))
+    }
+
     /// Try lexing the double character string prefix, updating the token flags accordingly.
     /// Returns `true` if it matches.
     fn try_double_char_prefix(&mut self, value: [char; 2]) -> bool {
@@ -732,7 +820,11 @@ impl<'src> Lexer<'src> {
             self.current_flags |= TokenFlags::TRIPLE_QUOTED_STRING;
         }
 
-        let ftcontext = InterpolatedStringContext::new(self.current_flags, self.nesting)?;
+        let ftcontext = InterpolatedStringContext::new(
+            self.current_flags,
+            self.nesting,
+            self.token_range().start(),
+        )?;
 
         let kind = ftcontext.kind();
 
@@ -771,18 +863,22 @@ impl<'src> Lexer<'src> {
                 // in the source code and the one returned by `self.cursor.first()` when
                 // we reach the end of the source code.
                 EOF_CHAR if self.cursor.is_eof() => {
+                    let detected_line = self.detected_line();
+                    let range = TextRange::empty(interpolated_string.start());
                     let error = if interpolated_string.is_triple_quoted() {
-                        InterpolatedStringErrorType::UnterminatedTripleQuotedString
+                        InterpolatedStringErrorType::UnterminatedTripleQuotedString {
+                            detected_line,
+                        }
                     } else {
-                        InterpolatedStringErrorType::UnterminatedString
+                        InterpolatedStringErrorType::UnterminatedString { detected_line }
                     };
 
-                    self.nesting = interpolated_string.nesting();
+                    self.reset_nesting(interpolated_string.nesting());
                     self.interpolated_strings.pop();
                     self.current_flags |= TokenFlags::UNCLOSED_STRING;
                     self.push_error(LexicalError::new(
                         LexicalErrorType::from_interpolated_string_error(error, string_kind),
-                        self.token_range(),
+                        range,
                     ));
 
                     break;
@@ -790,19 +886,27 @@ impl<'src> Lexer<'src> {
                 '\n' | '\r' if !interpolated_string.is_triple_quoted() => {
                     // https://github.com/astral-sh/ruff/issues/18632
 
-                    let error_type = if in_format_spec {
-                        InterpolatedStringErrorType::NewlineInFormatSpec
+                    let (error_type, range) = if in_format_spec {
+                        (
+                            InterpolatedStringErrorType::NewlineInFormatSpec,
+                            self.token_range(),
+                        )
                     } else {
-                        InterpolatedStringErrorType::UnterminatedString
+                        (
+                            InterpolatedStringErrorType::UnterminatedString {
+                                detected_line: self.detected_line(),
+                            },
+                            TextRange::empty(interpolated_string.start()),
+                        )
                     };
 
-                    self.nesting = interpolated_string.nesting();
+                    self.reset_nesting(interpolated_string.nesting());
                     self.interpolated_strings.pop();
                     self.current_flags |= TokenFlags::UNCLOSED_STRING;
 
                     self.push_error(LexicalError::new(
                         LexicalErrorType::from_interpolated_string_error(error_type, string_kind),
-                        self.token_range(),
+                        range,
                     ));
 
                     break;
@@ -893,10 +997,7 @@ impl<'src> Lexer<'src> {
                     self.cursor.skip_to_end();
 
                     self.current_flags |= TokenFlags::UNCLOSED_STRING;
-                    self.push_error(LexicalError::new(
-                        LexicalErrorType::UnclosedStringError,
-                        self.token_range(),
-                    ));
+                    self.push_unclosed_string_error(quote);
                     break;
                 };
 
@@ -930,11 +1031,7 @@ impl<'src> Lexer<'src> {
                 else {
                     self.cursor.skip_to_end();
                     self.current_flags |= TokenFlags::UNCLOSED_STRING;
-
-                    self.push_error(LexicalError::new(
-                        LexicalErrorType::UnclosedStringError,
-                        self.token_range(),
-                    ));
+                    self.push_unclosed_string_error(quote);
 
                     break;
                 };
@@ -965,10 +1062,7 @@ impl<'src> Lexer<'src> {
                 match quote_or_newline {
                     '\r' | '\n' => {
                         self.current_flags |= TokenFlags::UNCLOSED_STRING;
-                        self.push_error(LexicalError::new(
-                            LexicalErrorType::UnclosedStringError,
-                            self.token_range(),
-                        ));
+                        self.push_unclosed_string_error(quote);
                         break;
                     }
                     ch if ch == quote => {
@@ -981,6 +1075,161 @@ impl<'src> Lexer<'src> {
         }
 
         TokenKind::String
+    }
+
+    /// Pushes an [`LexicalErrorType::UnclosedStringError`] for the string token lexed so far,
+    /// reported at the start of the token.
+    fn push_unclosed_string_error(&mut self, quote: char) {
+        let range = self.token_range();
+        let body = &self.source[range];
+        let body = &body[body.find(quote).unwrap_or(0)..];
+        let mut escaped_end_quote = false;
+        let mut chars = body.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.next() == Some(quote) {
+                escaped_end_quote = true;
+                break;
+            }
+        }
+        let error = match self.interpolated_strings.current() {
+            // A string in a replacement field that opens with the quotes of the enclosing
+            // f-string or t-string is its end without the closing brace.
+            Some(interpolated_string)
+                if interpolated_string.quote_char() == quote
+                    && interpolated_string.is_triple_quoted()
+                        == self.current_flags.is_triple_quoted() =>
+            {
+                LexicalErrorType::from_interpolated_string_error(
+                    self.unclosed_replacement_field_error(),
+                    interpolated_string.kind(),
+                )
+            }
+            _ => LexicalErrorType::UnclosedStringError {
+                triple_quoted: self.current_flags.is_triple_quoted(),
+                escaped_end_quote,
+                detected_line: self.detected_line(),
+            },
+        };
+        self.push_error(LexicalError::new(error, TextRange::empty(range.start())));
+    }
+
+    /// Returns the one-based line number of the cursor, where a newline that ends the source
+    /// belongs to the line it terminates.
+    fn detected_line(&self) -> u32 {
+        let mut offset = self.offset();
+        if offset.to_usize() == self.source.len() && self.source.ends_with(['\n', '\r']) {
+            offset -= TextSize::new(1);
+        }
+        self.line_number(offset)
+    }
+
+    /// Returns the one-based line number of `offset`.
+    fn line_number(&self, offset: TextSize) -> u32 {
+        let source = self.source.as_bytes();
+        let newlines = source[..offset.to_usize()]
+            .iter()
+            .enumerate()
+            .filter(|&(index, &byte)| {
+                byte == b'\n' || (byte == b'\r' && source.get(index + 1) != Some(&b'\n'))
+            })
+            .count();
+        u32::try_from(newlines + 1).unwrap()
+    }
+
+    /// Returns the opening brace of the active replacement field and whether it is in a
+    /// format specifier. Brackets inside its expression are not replacement fields.
+    pub(crate) fn replacement_field(&self) -> Option<(TextSize, bool)> {
+        let context = self.interpolated_strings.current()?;
+        if self.nesting <= context.nesting() {
+            return None;
+        }
+        let implicit = self.nesting as usize - self.brackets.len();
+        let index =
+            (context.replacement_field_nesting(self.nesting) as usize).checked_sub(implicit)?;
+        let bracket = self.brackets.get(index)?;
+        (bracket.kind == '{').then_some((bracket.start, context.is_in_format_spec(self.nesting)))
+    }
+
+    fn unclosed_replacement_field_error(&self) -> InterpolatedStringErrorType {
+        if let Some((start, _)) = self.replacement_field() {
+            let opening_line = self.line_number(start);
+            if opening_line != self.line_number(self.token_range().start()) {
+                return InterpolatedStringErrorType::UnclosedLbraceOnLine { opening_line };
+            }
+        }
+        InterpolatedStringErrorType::UnclosedLbrace
+    }
+
+    /// Returns the error for reaching the end of the source unexpectedly at `range`: the innermost
+    /// bracket that is not closed, if any.
+    fn eof_error(&self, range: TextRange) -> LexicalError {
+        match self.brackets.last() {
+            Some(bracket) => LexicalError::new(
+                LexicalErrorType::UnclosedBracket {
+                    opening: bracket.kind,
+                    incomplete: true,
+                },
+                TextRange::empty(bracket.start),
+            ),
+            None => LexicalError::new(LexicalErrorType::Eof, range),
+        }
+    }
+
+    /// Enters the opening bracket `kind` at the current token.
+    fn open_bracket(&mut self, kind: char) {
+        let start = self.token_range().start();
+        if self.nesting >= MAX_NESTING {
+            self.errors.push(LexicalError::new(
+                LexicalErrorType::TooDeeplyNestedBrackets,
+                TextRange::empty(start),
+            ));
+        }
+        self.nesting += 1;
+        self.brackets.push(OpenBracket { kind, start });
+    }
+
+    /// Leaves the innermost bracket at the closing bracket `closing`, reporting a closing bracket
+    /// that has no opening bracket or does not match it.
+    fn close_bracket(&mut self, closing: char) {
+        let start = self.token_range().start();
+        let at_interpolation_brace =
+            self.interpolated_strings
+                .current()
+                .filter(|interpolated_string| {
+                    interpolated_string.is_at_interpolation_brace(self.nesting)
+                });
+        let error = match self.brackets.pop() {
+            Some(open) if open.kind == opening_bracket(closing) => None,
+            Some(open) if open.kind == '{' && at_interpolation_brace.is_some() => {
+                Some(LexicalErrorType::from_interpolated_string_error(
+                    InterpolatedStringErrorType::UnmatchedBracket(closing),
+                    at_interpolation_brace.unwrap().kind(),
+                ))
+            }
+            Some(open) => {
+                let opening_line = self.line_number(open.start);
+                Some(LexicalErrorType::MismatchedBracket {
+                    closing,
+                    opening: open.kind,
+                    opening_line: (opening_line != self.line_number(start)).then_some(opening_line),
+                })
+            }
+            None if self.nesting == 0 => Some(LexicalErrorType::UnmatchedBracket { closing }),
+            None => None,
+        };
+        if let Some(error) = error {
+            self.errors
+                .push(LexicalError::new(error, TextRange::empty(start)));
+        }
+        self.nesting = self.nesting.saturating_sub(1);
+    }
+
+    /// Sets the nesting level to `nesting`, dropping the brackets inside it.
+    fn reset_nesting(&mut self, nesting: u32) {
+        let implicit = self.nesting as usize - self.brackets.len();
+        self.brackets
+            .truncate((nesting as usize).saturating_sub(implicit));
+        self.nesting = nesting;
     }
 
     /// Numeric lexing. The feast can start!
@@ -1000,7 +1249,7 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    /// Lex a hex/octal/decimal/binary number without a decimal point.
+    /// Lex a hex/octal/binary number after its `0x`, `0o` or `0b` prefix.
     fn lex_number_radix(&mut self, radix: Radix) -> TokenKind {
         #[cfg(debug_assertions)]
         {
@@ -1008,98 +1257,176 @@ impl<'src> Lexer<'src> {
             debug_assert_matches!(self.cursor.previous().to_ascii_lowercase(), 'x' | 'o' | 'b');
         }
 
-        let number = self.radix_run(radix);
-        if !number.has_digit {
-            let err = u64::from_str_radix("", radix.as_u32()).unwrap_err();
-            return self.push_error(LexicalError::new(
-                LexicalErrorType::OtherError(format!("{err:?}").into_boxed_str()),
-                self.token_range(),
-            ));
-        }
-        TokenKind::Int
-    }
-
-    /// Lex a normal number, that is, no octal, hex or binary number.
-    fn lex_decimal_number(&mut self, first_digit_or_dot: char) -> TokenKind {
-        #[cfg(debug_assertions)]
-        debug_assert!(self.cursor.previous().is_ascii_digit() || self.cursor.previous() == '.');
-        let start_is_zero = first_digit_or_dot == '0';
-
-        let mut integer_part = RadixRun {
-            has_digit: first_digit_or_dot != '.',
-            has_nonzero_digit: first_digit_or_dot != '.' && first_digit_or_dot != '0',
-        };
-        if first_digit_or_dot != '.' {
-            integer_part.has_nonzero_digit |= self.radix_run(Radix::Decimal).has_nonzero_digit;
-        }
-
-        let is_float = if first_digit_or_dot == '.' || self.cursor.eat_char('.') {
-            if self.cursor.eat_char('_') {
-                return self.push_error(LexicalError::new(
-                    LexicalErrorType::OtherError("Invalid Syntax".to_string().into_boxed_str()),
-                    TextRange::new(self.offset() - TextSize::new(1), self.offset()),
-                ));
-            }
-
-            self.radix_run(Radix::Decimal);
-            true
-        } else {
-            // Normal number:
-            false
-        };
-
-        let is_float = match self.cursor.rest().as_bytes() {
-            [b'e' | b'E', b'0'..=b'9', ..] | [b'e' | b'E', b'-' | b'+', b'0'..=b'9', ..] => {
-                // 'e' | 'E'
-                self.cursor.bump();
-
-                self.cursor.eat_if(|c| matches!(c, '+' | '-'));
-
-                self.radix_run(Radix::Decimal);
-
-                true
-            }
-            _ => is_float,
-        };
-
-        if self.cursor.eat_if(|c| matches!(c, 'j' | 'J')).is_some() {
-            TokenKind::Complex
-        } else if is_float {
-            TokenKind::Float
-        } else if start_is_zero && integer_part.has_nonzero_digit {
-            // Leading zeros in decimal integer literals are not permitted.
-            self.push_error(LexicalError::new(
-                LexicalErrorType::OtherError(
-                    "Invalid decimal integer literal"
-                        .to_string()
-                        .into_boxed_str(),
-                ),
-                self.token_range(),
-            ))
-        } else {
-            TokenKind::Int
-        }
-    }
-
-    /// Consume a sequence of numbers with the given radix,
-    /// the digits can be decorated with underscores
-    /// like this: '`1_2_3_4`' == '1234'
-    fn radix_run(&mut self, radix: Radix) -> RadixRun {
-        let mut run = RadixRun::default();
         loop {
-            if let Some(c) = self.cursor.eat_if(|c| radix.is_digit(c)) {
-                run.has_digit = true;
-                run.has_nonzero_digit |= c != '0';
+            self.cursor.eat_char('_');
+            if !radix.is_digit(self.cursor.first()) {
+                return self.push_invalid_radix_digit(radix);
             }
-            // Number that contains `_` separators.
-            else if self.cursor.first() == '_' && radix.is_digit(self.cursor.second()) {
-                // Skip over `_`
-                self.cursor.bump();
-            } else {
+            self.cursor.eat_while(|c| radix.is_digit(c));
+            if self.cursor.first() != '_' {
                 break;
             }
         }
-        run
+        if self.cursor.first().is_ascii_digit() && radix != Radix::Hex {
+            return self.push_invalid_radix_digit(radix);
+        }
+        self.verify_end_of_number(radix.kind());
+        TokenKind::Int
+    }
+
+    /// Pushes the error for a character after the prefix or an `_` of a hex/octal/binary number
+    /// that is not one of its digits.
+    fn push_invalid_radix_digit(&mut self, radix: Radix) -> TokenKind {
+        let kind = radix.kind();
+        let digit = self.cursor.first();
+        let error = if digit.is_ascii_digit() && radix != Radix::Hex {
+            self.cursor.bump();
+            LexicalErrorType::InvalidDigit { digit, kind }
+        } else {
+            LexicalErrorType::InvalidNumberLiteral { kind }
+        };
+        self.push_number_error(error)
+    }
+
+    /// Lex a decimal number, starting with a digit or with a `.` followed by a digit.
+    fn lex_decimal_number(&mut self, first_digit_or_dot: char) -> TokenKind {
+        #[cfg(debug_assertions)]
+        debug_assert!(self.cursor.previous().is_ascii_digit() || self.cursor.previous() == '.');
+
+        let mut fraction = first_digit_or_dot == '.';
+        if first_digit_or_dot == '0' {
+            // Zeros, which may be followed by other digits only in a float or imaginary literal.
+            loop {
+                if self.cursor.eat_char('_') && !self.cursor.first().is_ascii_digit() {
+                    return self.push_number_error(LexicalErrorType::InvalidNumberLiteral {
+                        kind: NumberLiteralKind::Decimal,
+                    });
+                }
+                if !self.cursor.eat_char('0') {
+                    break;
+                }
+            }
+            let nonzero_start = self.offset();
+            let nonzero = self.cursor.first().is_ascii_digit();
+            if nonzero && !self.decimal_tail() {
+                return TokenKind::Unknown;
+            }
+            match self.cursor.first() {
+                '.' => {
+                    self.cursor.bump();
+                    fraction = true;
+                }
+                'e' | 'E' | 'j' | 'J' => {}
+                _ if nonzero => {
+                    self.errors.push(LexicalError::new(
+                        LexicalErrorType::LeadingZerosInDecimalInteger,
+                        TextRange::new(self.token_range().start(), nonzero_start),
+                    ));
+                    self.current_range = self.token_range();
+                    return TokenKind::Unknown;
+                }
+                _ => {}
+            }
+        } else if first_digit_or_dot != '.' {
+            if !self.decimal_tail() {
+                return TokenKind::Unknown;
+            }
+            fraction = self.cursor.eat_char('.');
+        }
+
+        let mut is_float = fraction;
+        if fraction && self.cursor.first().is_ascii_digit() && !self.decimal_tail() {
+            return TokenKind::Unknown;
+        }
+
+        if matches!(self.cursor.first(), 'e' | 'E') {
+            match self.cursor.second() {
+                '+' | '-' => {
+                    self.cursor.bump();
+                    self.cursor.bump();
+                    if !self.cursor.first().is_ascii_digit() {
+                        return self.push_number_error(LexicalErrorType::InvalidNumberLiteral {
+                            kind: NumberLiteralKind::Decimal,
+                        });
+                    }
+                }
+                second if !second.is_ascii_digit() => {
+                    // The `e` isn't part of the number.
+                    self.verify_end_of_number(NumberLiteralKind::Decimal);
+                    return if is_float {
+                        TokenKind::Float
+                    } else {
+                        TokenKind::Int
+                    };
+                }
+                _ => {
+                    self.cursor.bump();
+                }
+            }
+            if !self.decimal_tail() {
+                return TokenKind::Unknown;
+            }
+            is_float = true;
+        }
+
+        if self.cursor.eat_if(|c| matches!(c, 'j' | 'J')).is_some() {
+            self.verify_end_of_number(NumberLiteralKind::Imaginary);
+            TokenKind::Complex
+        } else {
+            self.verify_end_of_number(NumberLiteralKind::Decimal);
+            if is_float {
+                TokenKind::Float
+            } else {
+                TokenKind::Int
+            }
+        }
+    }
+
+    /// Consumes decimal digits, which may be separated by single underscores. Pushes an error and
+    /// returns `false` for an underscore that is not followed by a digit.
+    fn decimal_tail(&mut self) -> bool {
+        loop {
+            self.cursor.eat_while(|c| c.is_ascii_digit());
+            if !self.cursor.eat_char('_') {
+                return true;
+            }
+            if !self.cursor.first().is_ascii_digit() {
+                self.push_number_error(LexicalErrorType::InvalidNumberLiteral {
+                    kind: NumberLiteralKind::Decimal,
+                });
+                return false;
+            }
+        }
+    }
+
+    /// Pushes an error for the number literal at its last consumed character, ending the token.
+    fn push_number_error(&mut self, error: LexicalErrorType) -> TokenKind {
+        self.errors.push(LexicalError::new(
+            error,
+            TextRange::empty(self.offset() - TextSize::new(1)),
+        ));
+        self.current_range = self.token_range();
+        TokenKind::Unknown
+    }
+
+    /// Pushes an error if the number literal is directly followed by a name, unless the name starts
+    /// with a keyword that can follow a number in valid code. The token is kept as a number.
+    fn verify_end_of_number(&mut self, kind: NumberLiteralKind) {
+        let rest = self.cursor.rest();
+        let before_keyword = ["and", "else", "for", "if", "in", "is", "not", "or"]
+            .iter()
+            .any(|keyword| rest.starts_with(keyword));
+        if !before_keyword
+            && rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            self.errors.push(LexicalError::new(
+                LexicalErrorType::InvalidNumberLiteral { kind },
+                TextRange::empty(self.offset() - TextSize::new(1)),
+            ));
+        }
     }
 
     /// Lex a single comment.
@@ -1138,14 +1465,27 @@ impl<'src> Lexer<'src> {
 
         // First, finish any unterminated interpolated-strings.
         while let Some(interpolated_string) = self.interpolated_strings.pop() {
-            self.nesting = interpolated_string.nesting();
-            self.push_error(LexicalError::new(
-                LexicalErrorType::from_interpolated_string_error(
-                    InterpolatedStringErrorType::UnterminatedString,
-                    interpolated_string.kind(),
+            // An unterminated replacement field reports its innermost open bracket.
+            let error = match self.brackets.last() {
+                Some(bracket) if self.nesting > interpolated_string.nesting() => LexicalError::new(
+                    LexicalErrorType::UnclosedBracket {
+                        opening: bracket.kind,
+                        incomplete: true,
+                    },
+                    TextRange::empty(bracket.start),
                 ),
-                self.token_range(),
-            ));
+                _ => LexicalError::new(
+                    LexicalErrorType::from_interpolated_string_error(
+                        InterpolatedStringErrorType::UnterminatedString {
+                            detected_line: self.detected_line(),
+                        },
+                        interpolated_string.kind(),
+                    ),
+                    TextRange::empty(interpolated_string.start()),
+                ),
+            };
+            self.reset_nesting(interpolated_string.nesting());
+            self.push_error(error);
         }
 
         // Second, finish all nestings.
@@ -1154,9 +1494,33 @@ impl<'src> Lexer<'src> {
         let init_nesting = u32::from(self.mode == Mode::ParenthesizedExpression);
 
         if self.nesting > init_nesting {
+            let error = self.eof_error(self.token_range());
             // Reset the nesting to avoid going into infinite loop.
             self.nesting = 0;
-            return self.push_error(LexicalError::new(LexicalErrorType::Eof, self.token_range()));
+            self.brackets.clear();
+            self.push_error(error);
+            self.current_range = self.token_range();
+            return TokenKind::Unknown;
+        }
+
+        if self.mode == Mode::Single {
+            // CPython's interactive token feed turns an end marker into a
+            // newline and queues the implied dedents, in that order.
+            if self.single_eof_dedents {
+                if !self.dont_imply_dedent && self.indentations.dedent().is_some() {
+                    self.single_parsing_started = true;
+                    return TokenKind::Dedent;
+                }
+                self.single_eof_dedents = false;
+            }
+            if self.single_parsing_started {
+                // Set the flag even when there are no dedents; it also keeps
+                // next_token() from treating this synthetic newline as input.
+                self.single_eof_dedents = true;
+                self.single_parsing_started = false;
+                return TokenKind::Newline;
+            }
+            return TokenKind::EndOfFile;
         }
 
         // Next, insert a trailing newline, if required.
@@ -1238,6 +1602,7 @@ impl<'src> Lexer<'src> {
         // Reduce the nesting level because the parser recovered from an error inside list parsing
         // i.e., it recovered from an unclosed parenthesis (`(`, `[`, or `{`).
         self.nesting -= 1;
+        let unclosed = self.brackets.pop();
 
         // The lexer can't be moved back for a triple-quoted f/t-string because the newlines are
         // part of the f/t-string itself, so there is no newline token to be emitted.
@@ -1267,6 +1632,7 @@ impl<'src> Lexer<'src> {
             TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace
         ) {
             self.nesting += 1;
+            self.brackets.extend(unclosed);
         }
 
         self.cursor = Cursor::new(self.source);
@@ -1321,8 +1687,8 @@ impl<'src> Lexer<'src> {
         }
 
         if self.errors.last().is_some_and(|error| {
-            error.location() == self.current_range
-                && matches!(error.error(), LexicalErrorType::UnclosedStringError)
+            error.location().start() == self.current_range.start()
+                && error.error().is_unclosed_string_error()
         }) {
             self.errors.pop();
         }
@@ -1332,7 +1698,7 @@ impl<'src> Lexer<'src> {
         self.current_kind = kind.end_token();
         self.current_flags = TokenFlags::empty();
 
-        self.nesting = interpolated_string.nesting();
+        self.reset_nesting(interpolated_string.nesting());
         self.interpolated_strings.pop();
 
         self.cursor = Cursor::new(self.source);
@@ -1361,8 +1727,8 @@ impl<'src> Lexer<'src> {
                 == AnyStringPrefix::Regular(StringLiteralPrefix::Raw { uppercase: false })
         {
             if self.errors.last().is_some_and(|error| {
-                error.location() == self.current_range
-                    && matches!(error.error(), LexicalErrorType::UnclosedStringError)
+                error.location().start() == self.current_range.start()
+                    && error.error().is_unclosed_string_error()
             }) {
                 self.errors.pop();
             }
@@ -1387,7 +1753,7 @@ impl<'src> Lexer<'src> {
     // SAFETY: Lexer doesn't allow files larger than 4GB
     #[expect(clippy::cast_possible_truncation)]
     #[inline]
-    fn offset(&self) -> TextSize {
+    pub(crate) fn offset(&self) -> TextSize {
         TextSize::new(self.source.len() as u32) - self.cursor.text_len()
     }
 
@@ -1400,8 +1766,11 @@ impl<'src> Lexer<'src> {
             cursor_offset: self.offset(),
             state: self.state,
             nesting: self.nesting,
+            brackets: self.brackets.clone(),
             indentations_checkpoint: self.indentations.checkpoint(),
             pending_indentation: self.pending_indentation,
+            single_parsing_started: self.single_parsing_started,
+            single_eof_dedents: self.single_eof_dedents,
             interpolated_strings_checkpoint: self.interpolated_strings.checkpoint(),
             errors_position: self.errors.len(),
         }
@@ -1416,8 +1785,11 @@ impl<'src> Lexer<'src> {
             cursor_offset,
             state,
             nesting,
+            brackets,
             indentations_checkpoint,
             pending_indentation,
+            single_parsing_started,
+            single_eof_dedents,
             interpolated_strings_checkpoint,
             errors_position,
         } = checkpoint;
@@ -1432,8 +1804,11 @@ impl<'src> Lexer<'src> {
         self.cursor = cursor;
         self.state = state;
         self.nesting = nesting;
+        self.brackets = brackets;
         self.indentations.rewind(indentations_checkpoint);
         self.pending_indentation = pending_indentation;
+        self.single_parsing_started = single_parsing_started;
+        self.single_eof_dedents = single_eof_dedents;
         self.interpolated_strings
             .rewind(interpolated_strings_checkpoint);
         self.errors.truncate(errors_position);
@@ -1441,6 +1816,35 @@ impl<'src> Lexer<'src> {
 
     pub(crate) fn finish(self) -> Vec<LexicalError> {
         self.errors
+    }
+
+    /// Returns the errors found so far.
+    pub(crate) fn errors(&self) -> &[LexicalError] {
+        &self.errors
+    }
+
+    /// Returns `true` if the lexer is inside an f-string or t-string.
+    pub(crate) fn in_interpolated_string(&self) -> bool {
+        self.interpolated_strings.current().is_some()
+    }
+}
+
+/// The maximum number of nested brackets.
+const MAX_NESTING: u32 = 200;
+
+/// An opening bracket that is not closed yet.
+#[derive(Copy, Clone, Debug)]
+struct OpenBracket {
+    kind: char,
+    start: TextSize,
+}
+
+/// Returns the opening bracket for the closing bracket `closing`.
+const fn opening_bracket(closing: char) -> char {
+    match closing {
+        ')' => '(',
+        ']' => '[',
+        _ => '{',
     }
 }
 
@@ -1451,8 +1855,11 @@ pub(crate) struct LexerCheckpoint {
     cursor_offset: TextSize,
     state: State,
     nesting: u32,
+    brackets: Vec<OpenBracket>,
     indentations_checkpoint: IndentationsCheckpoint,
     pending_indentation: Option<Indentation>,
+    single_parsing_started: bool,
+    single_eof_dedents: bool,
     interpolated_strings_checkpoint: InterpolatedStringsCheckpoint,
     errors_position: usize,
 }
@@ -1486,21 +1893,19 @@ impl State {
     }
 }
 
-#[derive(Copy, Clone, Debug)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum Radix {
     Binary,
     Octal,
-    Decimal,
     Hex,
 }
 
 impl Radix {
-    const fn as_u32(self) -> u32 {
+    const fn kind(self) -> NumberLiteralKind {
         match self {
-            Radix::Binary => 2,
-            Radix::Octal => 8,
-            Radix::Decimal => 10,
-            Radix::Hex => 16,
+            Radix::Binary => NumberLiteralKind::Binary,
+            Radix::Octal => NumberLiteralKind::Octal,
+            Radix::Hex => NumberLiteralKind::Hexadecimal,
         }
     }
 
@@ -1508,16 +1913,13 @@ impl Radix {
         match self {
             Radix::Binary => matches!(c, '0'..='1'),
             Radix::Octal => matches!(c, '0'..='7'),
-            Radix::Decimal => c.is_ascii_digit(),
             Radix::Hex => c.is_ascii_hexdigit(),
         }
     }
 }
 
-#[derive(Default)]
-struct RadixRun {
-    has_digit: bool,
-    has_nonzero_digit: bool,
+const fn is_quote(c: char) -> bool {
+    matches!(c, '\'' | '"')
 }
 
 fn single_char_prefix(c: char) -> Option<TokenFlags> {
@@ -2758,19 +3160,31 @@ t"{(lambda x:{x})}"
         assert_eq!(lex_fstring_error("f'{3:}}>10}'"), SingleRbrace);
         assert_eq!(lex_fstring_error(r"f'\{foo}\}'"), SingleRbrace);
 
-        assert_eq!(lex_fstring_error(r#"f""#), UnterminatedString);
-        assert_eq!(lex_fstring_error(r"f'"), UnterminatedString);
+        assert!(matches!(
+            lex_fstring_error(r#"f""#),
+            UnterminatedString { .. }
+        ));
+        assert!(matches!(
+            lex_fstring_error(r"f'"),
+            UnterminatedString { .. }
+        ));
 
-        assert_eq!(lex_fstring_error(r#"f""""#), UnterminatedTripleQuotedString);
-        assert_eq!(lex_fstring_error(r"f'''"), UnterminatedTripleQuotedString);
-        assert_eq!(
+        assert!(matches!(
+            lex_fstring_error(r#"f""""#),
+            UnterminatedTripleQuotedString { .. }
+        ));
+        assert!(matches!(
+            lex_fstring_error(r"f'''"),
+            UnterminatedTripleQuotedString { .. }
+        ));
+        assert!(matches!(
             lex_fstring_error(r#"f"""""#),
-            UnterminatedTripleQuotedString
-        );
-        assert_eq!(
+            UnterminatedTripleQuotedString { .. }
+        ));
+        assert!(matches!(
             lex_fstring_error(r#"f""""""#),
-            UnterminatedTripleQuotedString
-        );
+            UnterminatedTripleQuotedString { .. }
+        ));
     }
 
     fn lex_tstring_error(source: &str) -> InterpolatedStringErrorType {
@@ -2805,9 +3219,11 @@ t"{(lambda x:{x})}"
         [
             LexicalError {
                 error: FStringError(
-                    UnterminatedString,
+                    UnterminatedString {
+                        detected_line: 1,
+                    },
                 ),
-                location: 2..7,
+                location: 0..0,
             },
         ]
         ```
@@ -2832,14 +3248,17 @@ t"{(lambda x:{x})}"
         ```
         [
             LexicalError {
-                error: UnclosedStringError,
-                location: 3..4,
+                error: FStringError(
+                    UnclosedLbrace,
+                ),
+                location: 3..3,
             },
             LexicalError {
-                error: FStringError(
-                    UnterminatedString,
-                ),
-                location: 4..4,
+                error: UnclosedBracket {
+                    opening: '{',
+                    incomplete: true,
+                },
+                location: 2..2,
             },
         ]
         ```
@@ -2866,14 +3285,17 @@ t"{(lambda x:{x})}"
         ```
         [
             LexicalError {
-                error: UnclosedStringError,
-                location: 7..9,
+                error: FStringError(
+                    UnclosedLbrace,
+                ),
+                location: 7..7,
             },
             LexicalError {
-                error: FStringError(
-                    UnterminatedString,
-                ),
-                location: 9..9,
+                error: UnclosedBracket {
+                    opening: '{',
+                    incomplete: true,
+                },
+                location: 2..2,
             },
         ]
         ```
@@ -2895,19 +3317,31 @@ t"{(lambda x:{x})}"
         assert_eq!(lex_tstring_error("t'{3:}}>10}'"), SingleRbrace);
         assert_eq!(lex_tstring_error(r"t'\{foo}\}'"), SingleRbrace);
 
-        assert_eq!(lex_tstring_error(r#"t""#), UnterminatedString);
-        assert_eq!(lex_tstring_error(r"t'"), UnterminatedString);
+        assert!(matches!(
+            lex_tstring_error(r#"t""#),
+            UnterminatedString { .. }
+        ));
+        assert!(matches!(
+            lex_tstring_error(r"t'"),
+            UnterminatedString { .. }
+        ));
 
-        assert_eq!(lex_tstring_error(r#"t""""#), UnterminatedTripleQuotedString);
-        assert_eq!(lex_tstring_error(r"t'''"), UnterminatedTripleQuotedString);
-        assert_eq!(
+        assert!(matches!(
+            lex_tstring_error(r#"t""""#),
+            UnterminatedTripleQuotedString { .. }
+        ));
+        assert!(matches!(
+            lex_tstring_error(r"t'''"),
+            UnterminatedTripleQuotedString { .. }
+        ));
+        assert!(matches!(
             lex_tstring_error(r#"t"""""#),
-            UnterminatedTripleQuotedString
-        );
-        assert_eq!(
+            UnterminatedTripleQuotedString { .. }
+        ));
+        assert!(matches!(
             lex_tstring_error(r#"t""""""#),
-            UnterminatedTripleQuotedString
-        );
+            UnterminatedTripleQuotedString { .. }
+        ));
     }
 
     #[test]

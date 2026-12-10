@@ -39,6 +39,8 @@ Module(
                                         node_index: NodeIndex(None),
                                     },
                                     annotation: None,
+                                    runtime_type_comment: None,
+                                    runtime_type_comment_bytes: None,
                                 },
                                 default: None,
                             },
@@ -46,6 +48,7 @@ Module(
                         vararg: None,
                         kwonlyargs: [],
                         kwarg: None,
+                        runtime_defaults: None,
                     },
                     returns: None,
                     body: [
@@ -110,6 +113,7 @@ Module(
                                         ],
                                         ctx: Load,
                                         parenthesized: true,
+                                        runtime_elts: None,
                                     },
                                 ),
                             },
@@ -146,6 +150,7 @@ Module(
                                                         },
                                                     ),
                                                 ],
+                                                runtime_values: None,
                                             },
                                         ),
                                         optional_vars: None,
@@ -159,12 +164,20 @@ Module(
                                         },
                                     ),
                                 ],
+                                runtime_type_comment: None,
+                                runtime_type_comment_bytes: None,
+                                runtime_body: None,
                             },
                         ),
                     ],
+                    runtime_decorator_list: None,
+                    runtime_type_comment: None,
+                    runtime_type_comment_bytes: None,
+                    runtime_body: None,
                 },
             ),
         ],
+        runtime_body: None,
     },
 )
 ```
@@ -173,7 +186,7 @@ Module(
   |
 1 | def generate(flag):
 2 |     yield if flag else None
-  |     ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
+  |     ^^^^^ Syntax Error: yield expression cannot be used here
 3 |     (yield, 1)
 4 |     with (yield or 1): pass
   |
@@ -183,7 +196,7 @@ Module(
 1 | def generate(flag):
 2 |     yield if flag else None
 3 |     (yield, 1)
-  |      ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
+  |      ^^^^^ Syntax Error: yield expression cannot be used here
 4 |     with (yield or 1): pass
   |
 
@@ -192,4 +205,4 @@ Module(
 2 |     yield if flag else None
 3 |     (yield, 1)
 4 |     with (yield or 1): pass
-  |           ^^^^^ Syntax Error: Unparenthesized yield expression cannot be used here
+  |           ^^^^^ Syntax Error: yield expression cannot be used here

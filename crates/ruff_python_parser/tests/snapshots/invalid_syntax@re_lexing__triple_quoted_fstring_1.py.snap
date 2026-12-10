@@ -46,6 +46,9 @@ Module(
                                                     debug_text: None,
                                                     conversion: None,
                                                     format_spec: None,
+                                                    runtime_str: None,
+                                                    runtime_interpolation_format_spec: None,
+                                                    runtime_formatted_value_format_spec: None,
                                                 },
                                             ),
                                         ],
@@ -58,11 +61,14 @@ Module(
                                     },
                                 ),
                             },
+                            runtime_joined_str: None,
+                            runtime_values: None,
                         },
                     ),
                 },
             ),
         ],
+        runtime_body: None,
     },
 )
 ```
@@ -72,18 +78,36 @@ Module(
 3 |   # https://github.com/astral-sh/ruff/issues/11929
 4 |
 5 |   f"""hello {x # comment    
+  |  ____________^
+6 | | y = 1
+  | |_^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
+
+
+  |
+3 | # https://github.com/astral-sh/ruff/issues/11929
+4 |
+5 | f"""hello {x # comment    
+  | ^ Syntax Error: unterminated triple-quoted f-string literal (detected at line 6)
+6 | y = 1
+  |
+
+
+  |
+3 |   # https://github.com/astral-sh/ruff/issues/11929
+4 |
+5 |   f"""hello {x # comment    
   |  ___________________________^
 6 | | y = 1
-  | |_____^ Syntax Error: f-string: unterminated triple-quoted string
+  | |_____^ Syntax Error: invalid syntax
 
 
   |
 5 | f"""hello {x # comment    
 6 | y = 1
-  | ^ Syntax Error: f-string: expecting `}`
+  | ^ Syntax Error: f-string: expecting '}'
 
 
   |
 5 | f"""hello {x # comment    
 6 | y = 1
-  |      ^ Syntax Error: Expected a statement
+  |      ^ Syntax Error: invalid syntax
