@@ -16,6 +16,9 @@ pub(crate) struct TokenSource<'src> {
     /// is finished consuming all the tokens. Note that unlike the emitted tokens, this vector
     /// holds both the trivia and non-trivia tokens.
     tokens: Vec<Token>,
+
+    /// Unmatched opening brackets in the consumed token stream, not lexer lookahead.
+    bracket_level: usize,
 }
 
 impl<'src> TokenSource<'src> {
@@ -24,6 +27,7 @@ impl<'src> TokenSource<'src> {
         TokenSource {
             lexer,
             tokens: allocate_tokens_vec(&source[start_offset.to_usize()..]),
+            bracket_level: 0,
         }
     }
 
@@ -114,6 +118,7 @@ impl<'src> TokenSource<'src> {
             .0;
 
         // Trim the already bumped logical line token (and comments coming after it) as it might now have become a logical line token
+        // This suffix is only newline and comment trivia, so bracket_level is unchanged.
         self.tokens.truncate(non_logical_line_index);
 
         #[cfg(debug_assertions)]
@@ -176,6 +181,13 @@ impl<'src> TokenSource<'src> {
     ///
     /// It pushes the given kind to the token vector with the current token range.
     pub(crate) fn bump(&mut self, kind: TokenKind) {
+        match kind {
+            TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => self.bracket_level += 1,
+            TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
+                self.bracket_level = self.bracket_level.saturating_sub(1);
+            }
+            _ => {}
+        }
         self.tokens
             .push(Token::new(kind, self.current_range(), self.current_flags()));
         self.do_bump();
@@ -211,6 +223,7 @@ impl<'src> TokenSource<'src> {
         TokenSourceCheckpoint {
             lexer_checkpoint: self.lexer.checkpoint(),
             tokens_position: self.tokens.len(),
+            bracket_level: self.bracket_level,
         }
     }
 
@@ -219,10 +232,16 @@ impl<'src> TokenSource<'src> {
         let TokenSourceCheckpoint {
             lexer_checkpoint,
             tokens_position,
+            bracket_level,
         } = checkpoint;
 
         self.lexer.rewind(lexer_checkpoint);
         self.tokens.truncate(tokens_position);
+        self.bracket_level = bracket_level;
+    }
+
+    pub(crate) const fn bracket_level(&self) -> usize {
+        self.bracket_level
     }
 
     /// Returns the tokens bumped so far, including the trivia tokens.
@@ -268,6 +287,7 @@ impl<'src> TokenSource<'src> {
 pub(crate) struct TokenSourceCheckpoint {
     lexer_checkpoint: LexerCheckpoint,
     tokens_position: usize,
+    bracket_level: usize,
 }
 
 /// Allocates a token buffer with a capacity intended to skip early grows.
