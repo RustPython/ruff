@@ -474,15 +474,6 @@ Module(
 2 | f(x, a.b c)
 3 | x[1 + 2 3]
 4 | f"{a b}"
-  | ^^^^^^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
-5 | A tokenizer error in or right after the first expression comes first.
-  |
-
-
-  |
-2 | f(x, a.b c)
-3 | x[1 + 2 3]
-4 | f"{a b}"
   |    ^^^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
 5 | A tokenizer error in or right after the first expression comes first.
   |
@@ -493,15 +484,6 @@ Module(
 3 | x[1 + 2 3]
 4 | f"{a b}"
   |      ^ Syntax Error: f-string: expecting '}'
-5 | A tokenizer error in or right after the first expression comes first.
-  |
-
-
-  |
-2 | f(x, a.b c)
-3 | x[1 + 2 3]
-4 | f"{a b}"
-  |      ^ Syntax Error: invalid syntax
 5 | A tokenizer error in or right after the first expression comes first.
   |
 

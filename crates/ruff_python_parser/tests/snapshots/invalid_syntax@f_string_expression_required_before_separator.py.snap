@@ -203,14 +203,6 @@ Module(
 
   |
 1 | f"{=x}"
-  | ^^^^^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
-2 | f"{!r}"
-3 | t"{:x}"
-  |
-
-
-  |
-1 | f"{=x}"
   |    ^ Syntax Error: f-string: valid expression required before '='
 2 | f"{!r}"
 3 | t"{:x}"
@@ -220,14 +212,6 @@ Module(
   |
 1 | f"{=x}"
   |     ^ Syntax Error: f-string: expecting '!', or ':', or '}'
-2 | f"{!r}"
-3 | t"{:x}"
-  |
-
-
-  |
-1 | f"{=x}"
-  |     ^ Syntax Error: invalid syntax
 2 | f"{!r}"
 3 | t"{:x}"
   |

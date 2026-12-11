@@ -416,17 +416,6 @@ Module(
 
 
   |
-3 |   # https://github.com/astral-sh/ruff/issues/12004
-4 |
-5 | / f'middle {'string':\
-6 | |         'format spec'}
-  | |_______________^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
-7 |
-8 |   f'middle {'string':\\
-  |
-
-
-  |
 5 | f'middle {'string':\
 6 |         'format spec'}
   |         ^ Syntax Error: f-string: expecting '}', or format specs
@@ -499,14 +488,6 @@ Module(
 11 | f'middle {'string':\\\
 12 |         'format spec'}
    |
-
-
-   |
- 9 |           'format spec'}
-10 |
-11 | / f'middle {'string':\\\
-12 | |         'format spec'}
-   | |_______________^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
 
 
    |

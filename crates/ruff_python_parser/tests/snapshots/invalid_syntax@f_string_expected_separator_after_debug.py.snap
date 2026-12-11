@@ -89,17 +89,7 @@ Module(
 
   |
 1 | f"{x=y}"
-  | ^^^^^^ Syntax Error: invalid syntax. Perhaps you forgot a comma?
-
-
-  |
-1 | f"{x=y}"
   |      ^ Syntax Error: f-string: expecting '!', or ':', or '}'
-
-
-  |
-1 | f"{x=y}"
-  |      ^ Syntax Error: invalid syntax
 
 
   |

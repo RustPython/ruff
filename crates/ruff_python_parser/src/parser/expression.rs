@@ -295,7 +295,15 @@ impl<'src> Parser<'src> {
         ) {
             self.check_statement_before_if_expression();
         }
+        let errors_before_expr = self.errors.len();
         let parsed_expr = self.parse_conditional_expression_without_comma_check(context);
+        if self.errors.len() != errors_before_expr
+            && (parsed_expr.expr.is_f_string_expr() || parsed_expr.expr.is_t_string_expr())
+        {
+            // A malformed replacement field can leave its own tokens behind.
+            // They are not an expression adjacent to the entire string literal.
+            return parsed_expr;
+        }
         if !self.check_expression_between_strings(&parsed_expr) {
             self.check_missing_comma(&parsed_expr);
         }

@@ -3998,11 +3998,15 @@ impl<'src> Parser<'src> {
                     }
                 }
                 _ if parser.at_identifier_or_soft_keyword() => {
+                    let errors_before_param = parser.errors.len();
                     let param = parser.parse_parameter_with_default(param_start, function_kind);
 
                     // TODO(dhruvmanila): Pyright seems to only highlight the first non-default argument
                     // https://github.com/microsoft/pyright/blob/3b70417dd549f6663b8f86a76f75d8dfd450f4a8/packages/pyright-internal/src/parser/parser.ts#L2038-L2042
-                    if param.default.is_none()
+                    // An invalid default produces no AST value, but its own
+                    // diagnostic must not be replaced by a parameter-order error.
+                    if parser.errors.len() == errors_before_param
+                        && param.default.is_none()
                         && seen_default_param
                         && !seen_keyword_only_separator
                         && parameters.vararg.is_none()

@@ -106,3 +106,52 @@ fn comprehension_unpacking_operands_do_not_relax_displays() {
         assert_eq!(parsed.has_no_syntax_errors(), valid, "{source}: {parsed:?}");
     }
 }
+
+#[test]
+fn malformed_defaults_and_fields_keep_their_own_diagnostic() {
+    let options = ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY315);
+    for (source, message, start, end) in [
+        (
+            "def foo(a=1,d=,c):\n    pass\n",
+            "expected default value expression",
+            13,
+            14,
+        ),
+        (
+            "def foo(a=1,b,c=):\n    pass\n",
+            "parameter without a default follows parameter with a default",
+            12,
+            13,
+        ),
+        (
+            "f'{6 0}'",
+            "invalid syntax. Perhaps you forgot a comma?",
+            3,
+            6,
+        ),
+        (
+            "t'{x y}'",
+            "invalid syntax. Perhaps you forgot a comma?",
+            3,
+            6,
+        ),
+        (
+            "[f'{1}' 2]",
+            "invalid syntax. Perhaps you forgot a comma?",
+            1,
+            9,
+        ),
+    ] {
+        let parsed = parse_unchecked(source, options.clone());
+        let error = &parsed.errors()[0];
+        assert_eq!(error.error.to_string(), message, "{source}");
+        assert_eq!(
+            (
+                error.location.start().to_usize(),
+                error.location.end().to_usize()
+            ),
+            (start, end),
+            "{source}"
+        );
+    }
+}
