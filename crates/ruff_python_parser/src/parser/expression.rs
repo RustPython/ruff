@@ -510,7 +510,7 @@ impl<'src> Parser<'src> {
             if let Expr::Name(name) = &first.expr
                 && !first.is_parenthesized
                 && !self.at(TokenKind::Lpar)
-                && (self.bracket_level() == 0
+                && (self.tokens.bracket_level() == 0
                     || self.at(TokenKind::String)
                     || matches!(name.id.as_str(), "print" | "exec"))
                 && self.decoder_abort.is_none()
@@ -538,7 +538,7 @@ impl<'src> Parser<'src> {
         let (first_kind, first_range) = self.token_after(first.start());
         if (first_kind == TokenKind::Identifier
             && matches!(self.src_text(first_range), "_" | "case" | "match" | "type"))
-            || self.bracket_level() == 0
+            || self.tokens.bracket_level() == 0
         {
             return;
         }
@@ -2600,7 +2600,7 @@ impl<'src> Parser<'src> {
         // t"{lambda x: x}"
         let outer_field = self
             .replacement_field
-            .replace((string_kind, self.bracket_level()));
+            .replace((string_kind, self.tokens.bracket_level()));
         let value = self.parse_yield_or_star_expressions();
         self.replacement_field = outer_field;
         self.check_replacement_field_expression(
@@ -4148,7 +4148,7 @@ impl<'src> Parser<'src> {
         if !is_operand
             && self.at(TokenKind::Colon)
             && let Some((kind, level)) = self.replacement_field
-            && level == self.bracket_level()
+            && level == self.tokens.bracket_level()
         {
             // test_err lambda_in_replacement_field
             // f"{lambda x:x}"

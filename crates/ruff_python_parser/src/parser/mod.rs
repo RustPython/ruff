@@ -541,21 +541,6 @@ impl<'src> Parser<'src> {
             .map(|token| (token.kind(), token.range()))
     }
 
-    /// Returns how many brackets enclose the tokens bumped so far.
-    fn bracket_level(&self) -> usize {
-        let mut level = 0usize;
-        for token in self.tokens.bumped() {
-            match token.kind() {
-                TokenKind::Lpar | TokenKind::Lsqb | TokenKind::Lbrace => level += 1,
-                TokenKind::Rpar | TokenKind::Rsqb | TokenKind::Rbrace => {
-                    level = level.saturating_sub(1);
-                }
-                _ => {}
-            }
-        }
-        level
-    }
-
     /// Returns the innermost bracket enclosing the tokens bumped so far, or `None` if there is
     /// none or it starts an f-string or t-string replacement field.
     fn innermost_bracket(&self) -> Option<Bracket> {
