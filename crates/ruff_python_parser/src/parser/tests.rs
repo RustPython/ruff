@@ -84,6 +84,36 @@ fn grammar_order_reports_generator_prefix_before_non_argument_recovery() {
 }
 
 #[test]
+fn grammar_order_reports_complete_generator_after_other_arguments() {
+    for (source, generator_start) in [
+        ("f(0, x for x in y, @)", 5),
+        ("f(*a, x for x in y, /)", 6),
+        ("f(key=0, x for x in y)", 9),
+        ("f(key=0, x for x in y, *$)", 9),
+        ("class C(x for x in y, $): pass", 8),
+        ("class C(key=0, x for x in y): pass", 15),
+        ("f(x for x in y, x for x in y)", 2),
+        ("f(0, x for x in y\n  $)", 5),
+    ] {
+        let parsed = parse_unchecked(
+            source,
+            ParseOptions::from(Mode::Module).with_preserved_error_order(),
+        );
+        assert_eq!(
+            parsed.errors().first(),
+            Some(&ParseError {
+                error: ParseErrorType::UnparenthesizedGeneratorExpression,
+                location: TextRange::new(
+                    TextSize::new(generator_start),
+                    TextSize::new(generator_start + 12),
+                ),
+            }),
+            "{source}",
+        );
+    }
+}
+
+#[test]
 fn test_modes() {
     let source = "a[0][1][2][3][4]";
 

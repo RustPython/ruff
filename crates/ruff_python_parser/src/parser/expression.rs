@@ -1201,6 +1201,8 @@ impl<'src> Parser<'src> {
         let mut seen_keyword_unpacking = false; // **foo
         let mut first_argument = true;
         let mut reported_generator = None;
+        let mut seen_unparenthesized_generator = false;
+        let arguments_errors_start = self.errors.len();
         // The first positional argument after a keyword argument, reported where the arguments
         // end, and the number of errors before it.
         let mut positional_after_keyword: Option<(ParseErrorType, usize)> = None;
@@ -1268,7 +1270,6 @@ impl<'src> Parser<'src> {
                     seen_keyword_unpacking = true;
                 } else {
                     let start = parser.node_start();
-                    let errors_start = parser.errors.len();
                     let mut parsed_expr = parser.parse_named_expression_without_assignment_check(
                         ExpressionContext::starred_conditional(),
                     );
@@ -1292,22 +1293,34 @@ impl<'src> Parser<'src> {
                                 start,
                                 Parenthesized::No,
                             );
-                            // CPython's invalid_arguments accepts `expression for_if_clauses ','`
-                            // when the optional tail cannot start. Report the accepted prefix
-                            // before recovering the tail, but leave possible argument starters to
-                            // their own productions (for example, an invalid star expression).
+                            // The invalid_arguments production `args ',' expression
+                            // for_if_clauses` ends at the generator, before any following
+                            // recovery and before the positional-after-keyword fallback.
+                            // Class bases use the same arguments production.
                             if parser.options.preserve_error_order
-                                && matches!(context, ArgumentsContext::Call)
-                                && is_first_argument
+                                && !seen_unparenthesized_generator
+                                && positional_after_keyword.is_none()
                                 && is_plain_element
-                                && errors_start == parser.errors.len()
-                                && parser.at(TokenKind::Comma)
+                                && arguments_errors_start == parser.errors.len()
                             {
-                                let next = parser.peek();
-                                if !EXPR_SET.contains(next)
-                                    && !next.is_soft_keyword()
-                                    && !matches!(next, TokenKind::EndOfFile | TokenKind::Rpar)
-                                {
+                                let report_prefix = (!is_first_argument
+                                    && matches!(
+                                        parser.current_token_kind(),
+                                        TokenKind::Comma | TokenKind::Rpar
+                                    ))
+                                    || (is_first_argument && parser.at(TokenKind::Comma) && {
+                                        // In the first-argument form only, a possible
+                                        // argument tail can raise its own more specific
+                                        // error before the grammar accepts the prefix.
+                                        let next = parser.peek();
+                                        !EXPR_SET.contains(next)
+                                            && !next.is_soft_keyword()
+                                            && !matches!(
+                                                next,
+                                                TokenKind::EndOfFile | TokenKind::Rpar
+                                            )
+                                    });
+                                if report_prefix {
                                     parser.add_error(
                                         ParseErrorType::UnparenthesizedGeneratorExpression,
                                         generator.range,
@@ -1315,6 +1328,7 @@ impl<'src> Parser<'src> {
                                     reported_generator = Some(generator.range);
                                 }
                             }
+                            seen_unparenthesized_generator = true;
                             parsed_expr = Expr::Generator(generator).into();
                         }
                         _ => {
