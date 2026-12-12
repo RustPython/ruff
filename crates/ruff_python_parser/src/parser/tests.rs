@@ -3,8 +3,8 @@ use ruff_python_ast::{Expr, InterpolatedStringElement, IpyEscapeKind, Number, St
 use ruff_text_size::{Ranged, TextRange, TextSize};
 
 use crate::{
-    LexicalErrorType, Mode, ParseError, ParseErrorType, ParseOptions, parse, parse_cells_unchecked, parse_expression,
-    parse_module, parse_unchecked,
+    LexicalErrorType, Mode, ParseError, ParseErrorType, ParseOptions, parse, parse_cells_unchecked,
+    parse_expression, parse_module, parse_unchecked,
 };
 
 #[test]
@@ -32,6 +32,30 @@ fn yield_recovery_reports_errors_in_source_order() {
         "{:?}",
         parsed.errors()
     );
+}
+
+#[test]
+fn grammar_order_keeps_missing_in_ahead_of_target_recovery() {
+    let source = "[x for x if y]";
+    let options = ParseOptions::from(Mode::Module);
+    let in_source_order = parse_unchecked(source, options.clone());
+    assert!(matches!(
+        &in_source_order.errors()[0].error,
+        ParseErrorType::InvalidAssignmentTarget { .. }
+    ));
+
+    let options = options.with_preserved_error_order();
+    let in_grammar_order = parse_unchecked(source, options.clone());
+    assert!(matches!(
+        &in_grammar_order.errors()[0].error,
+        ParseErrorType::OtherError(message) if message == "'in' expected after for-loop variables"
+    ));
+
+    let invalid_target = parse_unchecked("[x for (x + 1) in y]", options);
+    assert!(matches!(
+        &invalid_target.errors()[0].error,
+        ParseErrorType::InvalidAssignmentTarget { .. }
+    ));
 }
 
 #[test]
