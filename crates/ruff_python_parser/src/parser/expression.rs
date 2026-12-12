@@ -1200,6 +1200,7 @@ impl<'src> Parser<'src> {
         let mut seen_keyword_argument = false; // foo = 1
         let mut seen_keyword_unpacking = false; // **foo
         let mut first_argument = true;
+        let mut reported_generator = None;
         // The first positional argument after a keyword argument, reported where the arguments
         // end, and the number of errors before it.
         let mut positional_after_keyword: Option<(ParseErrorType, usize)> = None;
@@ -1267,6 +1268,7 @@ impl<'src> Parser<'src> {
                     seen_keyword_unpacking = true;
                 } else {
                     let start = parser.node_start();
+                    let errors_start = parser.errors.len();
                     let mut parsed_expr = parser.parse_named_expression_without_assignment_check(
                         ExpressionContext::starred_conditional(),
                     );
@@ -1282,12 +1284,38 @@ impl<'src> Parser<'src> {
                                 );
                             }
 
-                            parsed_expr = Expr::Generator(parser.parse_generator_expression(
+                            let is_plain_element = !parsed_expr.is_parenthesized
+                                && !parsed_expr.is_unparenthesized_starred_expr()
+                                && !parsed_expr.is_unparenthesized_named_expr();
+                            let generator = parser.parse_generator_expression(
                                 parsed_expr.expr,
                                 start,
                                 Parenthesized::No,
-                            ))
-                            .into();
+                            );
+                            // CPython's invalid_arguments accepts `expression for_if_clauses ','`
+                            // when the optional tail cannot start. Report the accepted prefix
+                            // before recovering the tail, but leave possible argument starters to
+                            // their own productions (for example, an invalid star expression).
+                            if parser.options.preserve_error_order
+                                && matches!(context, ArgumentsContext::Call)
+                                && is_first_argument
+                                && is_plain_element
+                                && errors_start == parser.errors.len()
+                                && parser.at(TokenKind::Comma)
+                            {
+                                let next = parser.peek();
+                                if !EXPR_SET.contains(next)
+                                    && !next.is_soft_keyword()
+                                    && !matches!(next, TokenKind::EndOfFile | TokenKind::Rpar)
+                                {
+                                    parser.add_error(
+                                        ParseErrorType::UnparenthesizedGeneratorExpression,
+                                        generator.range,
+                                    );
+                                    reported_generator = Some(generator.range);
+                                }
+                            }
+                            parsed_expr = Expr::Generator(generator).into();
                         }
                         _ => {
                             if seen_keyword_unpacking
@@ -1476,7 +1504,7 @@ impl<'src> Parser<'src> {
             runtime_bases: None,
         };
 
-        self.validate_arguments(&arguments, has_trailing_comma, context);
+        self.validate_arguments(&arguments, has_trailing_comma, context, reported_generator);
 
         arguments
     }
@@ -4285,6 +4313,7 @@ impl<'src> Parser<'src> {
         arguments: &ast::Arguments,
         has_trailing_comma: bool,
         context: ArgumentsContext,
+        reported_generator: Option<TextRange>,
     ) {
         let generator_must_be_parenthesized = match context {
             ArgumentsContext::Call => has_trailing_comma || arguments.len() > 1,
@@ -4300,6 +4329,7 @@ impl<'src> Parser<'src> {
                     parenthesized: false,
                     ..
                 }) = arg.as_generator_expr()
+                    && Some(*range) != reported_generator
                 {
                     // test_ok args_unparenthesized_generator
                     // zip((x for x in range(10)), (y for y in range(10)))

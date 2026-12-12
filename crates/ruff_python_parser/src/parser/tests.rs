@@ -59,6 +59,31 @@ fn grammar_order_keeps_missing_in_ahead_of_target_recovery() {
 }
 
 #[test]
+fn grammar_order_reports_generator_prefix_before_non_argument_recovery() {
+    for suffix in [" $)", " @)", " /)", "\n $)", " $, 0)"] {
+        let source = format!("f(x for x in y,{suffix}");
+        let parsed = parse_unchecked(
+            &source,
+            ParseOptions::from(Mode::Module).with_preserved_error_order(),
+        );
+        let generator_error = ParseError {
+            error: ParseErrorType::UnparenthesizedGeneratorExpression,
+            location: TextRange::new(TextSize::new(2), TextSize::new(14)),
+        };
+        assert_eq!(parsed.errors().first(), Some(&generator_error), "{source}");
+        assert_eq!(
+            parsed
+                .errors()
+                .iter()
+                .filter(|e| **e == generator_error)
+                .count(),
+            1,
+            "{source}",
+        );
+    }
+}
+
+#[test]
 fn test_modes() {
     let source = "a[0][1][2][3][4]";
 
