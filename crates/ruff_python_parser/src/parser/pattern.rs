@@ -165,7 +165,8 @@ impl Parser<'_> {
         self.with_recursion(|parser| {
             let start = parser.node_start();
 
-            let mut lhs = match parser.current_token_kind() {
+            let lhs_start = parser.current_token_kind();
+            let mut lhs = match lhs_start {
                 TokenKind::Lbrace => Pattern::MatchMapping(parser.parse_match_pattern_mapping()),
                 TokenKind::Star => {
                     let star_pattern = parser.parse_match_pattern_star();
@@ -188,7 +189,9 @@ impl Parser<'_> {
                 parser.current_token_kind(),
                 TokenKind::Plus | TokenKind::Minus
             ) {
-                lhs = Pattern::MatchValue(parser.parse_complex_literal_pattern(lhs, start));
+                lhs = Pattern::MatchValue(
+                    parser.parse_complex_literal_pattern(lhs, lhs_start, start),
+                );
             }
 
             lhs
@@ -647,8 +650,10 @@ impl Parser<'_> {
     fn parse_complex_literal_pattern(
         &mut self,
         lhs: Pattern,
+        lhs_start: TokenKind,
         start: TextSize,
     ) -> ast::PatternMatchValue {
+        let operator_range = self.current_token_range();
         let operator = if self.eat(TokenKind::Plus) {
             Operator::Add
         } else {
@@ -657,23 +662,59 @@ impl Parser<'_> {
         };
 
         let lhs_value = if let Pattern::MatchValue(lhs) = lhs {
-            if !is_real_number(&lhs.value) {
-                self.add_error(ParseErrorType::ExpectedRealNumber, &lhs);
+            // The left operand is a bare number, or a number preceded by a sign.
+            // A group can lower to the same AST shape, but is not this production.
+            let number = match (lhs_start, lhs.value.as_ref()) {
+                (
+                    TokenKind::Int | TokenKind::Float | TokenKind::Complex,
+                    Expr::NumberLiteral(number),
+                ) => Some(number),
+                (TokenKind::Plus | TokenKind::Minus, Expr::UnaryOp(unary)) => {
+                    unary.operand.as_number_literal_expr()
+                }
+                _ => None,
+            };
+            match number {
+                Some(number) if matches!(number.value, Number::Complex { .. }) => {
+                    self.add_error(ParseErrorType::ExpectedRealNumber, number);
+                }
+                Some(_) => {}
+                None => self.add_error(
+                    ParseErrorType::OtherError("invalid syntax".into()),
+                    operator_range,
+                ),
             }
             lhs.value
         } else {
-            self.add_error(ParseErrorType::ExpectedRealNumber, &lhs);
+            self.add_error(
+                ParseErrorType::OtherError("invalid syntax".into()),
+                operator_range,
+            );
             Box::new(recovery::pattern_to_expr(lhs))
         };
 
-        let rhs_pattern = self.parse_match_pattern_lhs(AllowStarPattern::No);
-        let rhs_value = if let Pattern::MatchValue(rhs) = rhs_pattern {
-            if !is_complex_number(&rhs.value) {
-                self.add_error(ParseErrorType::ExpectedImaginaryNumber, &rhs);
+        // Python's imaginary_number production consumes exactly one NUMBER.
+        // Parse a broader pattern only to recover after reporting invalid syntax.
+        let rhs_pattern = match self.current_token_kind() {
+            TokenKind::Complex => self.parse_match_pattern_literal(),
+            TokenKind::Int | TokenKind::Float => {
+                self.add_error(
+                    ParseErrorType::ExpectedImaginaryNumber,
+                    self.current_token_range(),
+                );
+                self.parse_match_pattern_literal()
             }
+            _ => {
+                self.add_error(
+                    ParseErrorType::OtherError("invalid syntax".into()),
+                    self.current_token_range(),
+                );
+                self.parse_match_pattern_lhs(AllowStarPattern::No)
+            }
+        };
+        let rhs_value = if let Pattern::MatchValue(rhs) = rhs_pattern {
             rhs.value
         } else {
-            self.add_error(ParseErrorType::ExpectedImaginaryNumber, &rhs_pattern);
             Box::new(recovery::pattern_to_expr(rhs_pattern))
         };
 
@@ -846,32 +887,4 @@ impl AllowStarPattern {
     const fn is_no(self) -> bool {
         matches!(self, AllowStarPattern::No)
     }
-}
-
-/// Returns `true` if the given expression is a real number literal or a unary
-/// addition or subtraction of a real number literal.
-const fn is_real_number(expr: &Expr) -> bool {
-    match expr {
-        Expr::NumberLiteral(ast::ExprNumberLiteral {
-            value: ast::Number::Int(_) | ast::Number::Float(_),
-            ..
-        }) => true,
-        Expr::UnaryOp(ast::ExprUnaryOp {
-            op: ast::UnaryOp::UAdd | ast::UnaryOp::USub,
-            operand,
-            ..
-        }) => is_real_number(operand),
-        _ => false,
-    }
-}
-
-/// Returns `true` if the given expression is a complex number literal.
-const fn is_complex_number(expr: &Expr) -> bool {
-    matches!(
-        expr,
-        Expr::NumberLiteral(ast::ExprNumberLiteral {
-            value: ast::Number::Complex { .. },
-            ..
-        })
-    )
 }
