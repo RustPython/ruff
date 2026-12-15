@@ -691,10 +691,10 @@ impl std::fmt::Display for ParseErrorType {
                 f.write_str("case statement must be inside match statement")
             }
             ParseErrorType::ExpectedRealNumber => {
-                f.write_str("expected a real number in complex literal pattern")
+                f.write_str("real number required in complex literal")
             }
             ParseErrorType::ExpectedImaginaryNumber => {
-                f.write_str("expected an imaginary number in complex literal pattern")
+                f.write_str("imaginary number required in complex literal")
             }
             ParseErrorType::ExpectedExpression | ParseErrorType::ExpectedIdentifier => {
                 f.write_str("invalid syntax")

@@ -715,7 +715,7 @@ Module(
 21 |     case {None: *_}:
 22 |         pass
 23 |     case 1 + *_:
-   |              ^ Syntax Error: cannot use starred expression here
+   |              ^ Syntax Error: invalid syntax
 24 |         pass
    |
 

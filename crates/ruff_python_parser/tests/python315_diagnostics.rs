@@ -155,3 +155,54 @@ fn malformed_defaults_and_fields_keep_their_own_diagnostic() {
         );
     }
 }
+
+#[test]
+fn complex_match_pattern_operands_are_numeric_tokens() {
+    for (pattern, expected) in [
+        ("-1+2j", None),
+        ("+1-2j", None),
+        (
+            "-1+2",
+            Some(("imaginary number required in complex literal", "2")),
+        ),
+        (
+            "-1j+2j",
+            Some(("real number required in complex literal", "1j")),
+        ),
+        (
+            "+1j+x",
+            Some(("real number required in complex literal", "1j")),
+        ),
+        ("(1)+2j", Some(("invalid syntax", "+"))),
+        ("1+(2j)", Some(("invalid syntax", "("))),
+        ("-1 + +2j", Some(("invalid syntax", "+"))),
+        ("1+x", Some(("invalid syntax", "x"))),
+        (
+            "{1+2: value}",
+            Some(("imaginary number required in complex literal", "2")),
+        ),
+        (
+            "C(1+2)",
+            Some(("imaginary number required in complex literal", "2")),
+        ),
+    ] {
+        let source = format!("match obj:\n    case {pattern}: pass\n");
+        let parsed = parse_unchecked(
+            &source,
+            ParseOptions::from(Mode::Module).with_target_version(PythonVersion::PY315),
+        );
+        if let Some((message, token)) = expected {
+            let error = &parsed.errors()[0];
+            assert_eq!(error.error.to_string(), message, "{source}");
+            let start = usize::from(error.location.start());
+            let end = usize::from(error.location.end());
+            assert_eq!(&source[start..end], token, "{source}");
+        } else {
+            assert!(
+                parsed.errors().is_empty(),
+                "{source}: {:?}",
+                parsed.errors()
+            );
+        }
+    }
+}
