@@ -49,6 +49,10 @@ const PATTERN_START_SET: TokenSet = TokenSet::new([
 const MAPPING_PATTERN_START_SET: TokenSet = TokenSet::new([
     // Double star pattern
     TokenKind::DoubleStar,
+    // The grammar accepts interpolated strings as literal expressions here.
+    // Whether they are valid mapping keys is checked during compilation.
+    TokenKind::FStringStart,
+    TokenKind::TStringStart,
     // Value pattern
     TokenKind::Identifier,
 ])
