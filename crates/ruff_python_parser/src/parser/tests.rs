@@ -114,6 +114,39 @@ fn grammar_order_reports_complete_generator_after_other_arguments() {
 }
 
 #[test]
+fn mapping_pattern_accepts_interpolated_string_keys_in_ast() {
+    for (key, is_template) in [
+        (r#"f"first {value}""#, false),
+        (r#"f"first" "second""#, false),
+        (r#"t"first {value}""#, true),
+        (r#"t"first" t"second""#, true),
+    ] {
+        let source = format!(
+            r#"match subject:
+    case {{"plain": a, {key}: b, **rest}}:
+        pass
+"#
+        );
+        let suite = parse_module(&source).unwrap().into_suite();
+        let [Stmt::Match(statement)] = suite.as_slice() else {
+            panic!("expected a single match statement: {source}");
+        };
+        let ruff_python_ast::Pattern::MatchMapping(mapping) = &statement.cases[0].pattern else {
+            panic!("expected a mapping pattern: {source}");
+        };
+        assert_eq!(mapping.keys.len(), 2);
+        assert!(matches!(mapping.keys[0], Expr::StringLiteral(_)));
+        assert!(if is_template {
+            matches!(mapping.keys[1], Expr::TString(_))
+        } else {
+            matches!(mapping.keys[1], Expr::FString(_))
+        });
+        assert_eq!(mapping.patterns.len(), 2);
+        assert_eq!(mapping.rest.as_ref().unwrap().as_str(), "rest");
+    }
+}
+
+#[test]
 fn test_modes() {
     let source = "a[0][1][2][3][4]";
 
